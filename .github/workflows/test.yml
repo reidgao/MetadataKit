@@ -7,8 +7,8 @@ on:
 
 jobs:
   test:
-    # FoundationModels is imported unconditionally, so building needs the macOS 26 SDK.
-    runs-on: macos-26
+    # Explainer uses FoundationModels APIs from the macOS 27 SDK (behind availability checks), so building needs Xcode 27.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v5
       - run: swift --version

@@ -30,7 +30,7 @@ The test suite checks these guarantees on real files.
 ## Requirements
 
 - macOS 15 or later.
-- Xcode 26 or later to build, because FoundationModels needs the macOS 26 SDK. It is used only when available at run time; an app that supports macOS 15 should weak-link it (`OTHER_LDFLAGS = -weak_framework FoundationModels`).
+- Xcode 27 or later to build, because `Explainer` uses FoundationModels APIs from the macOS 27 SDK. They are used only when available at run time (Apple Intelligence readings need macOS 26); an app that supports macOS 15 should weak-link the framework (`OTHER_LDFLAGS = -weak_framework FoundationModels`).
 - ExifTool, which runs through the system `/usr/bin/perl`. This repository includes ExifTool 13.65 in `Vendor/exiftool`. It is not a package resource: an app ships its own copy and passes its path.
 
 ## Installation
