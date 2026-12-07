@@ -1,0 +1,16 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # FoundationModels is imported unconditionally, so building needs the macOS 26 SDK.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - run: swift --version
+      # Live Apple Intelligence tests skip themselves when the model isn't available, as on CI runners.
+      - run: swift test
