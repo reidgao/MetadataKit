@@ -84,4 +84,6 @@ Live Apple Intelligence tests run only where the model is available and skip the
 
 ## License
 
-MetadataKit is available under the MIT License; see [LICENSE](LICENSE). ExifTool in `Vendor/exiftool` and the fixtures taken from it are under ExifTool's own license, the same terms as Perl itself.
+Copyright (C) 2026 reidgao. MetadataKit is free software under the GNU General Public License, version 3 only (GPL-3.0-only); see [LICENSE](LICENSE). If you distribute software that includes it, that software must be licensed under the GPL too. For other terms, write to metadata@reidgao.com.
+
+ExifTool in `Vendor/exiftool` and the fixtures taken from it are under ExifTool's own license, the same terms as Perl itself. Contributions are welcome under the terms in [CONTRIBUTING.md](CONTRIBUTING.md).
