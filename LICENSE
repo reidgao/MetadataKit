@@ -20,10 +20,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----
-
-Vendor/exiftool is ExifTool by Phil Harvey (https://exiftool.org), free software
-under the same terms as Perl itself (the Artistic License or the GNU General
-Public License). Its own license, not the one above, applies to it. The test
-fixtures ExifTool.jpg, FlashPix.ppt and OOXML.docx come from ExifTool's test
-images and are under the same terms.
