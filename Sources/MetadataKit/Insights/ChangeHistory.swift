@@ -69,14 +69,14 @@ enum PDFHistory {
     private static let maxLinesPerPage = 2000
     private static let maxChanges = 500
 
-    private struct Snapshot {
+    struct Snapshot {
         var properties: [String: String] = [:]
         var pages: [[String]] = []
         var fields: [String: String] = [:]
         var notes: [Note] = []
     }
 
-    private struct Note: Hashable {
+    struct Note: Hashable {
         let page: Int
         let type: String
         let contents: String
@@ -97,27 +97,51 @@ enum PDFHistory {
         return ChangeHistory(revisions: snapshots.count, changes: Array(changes.prefix(maxChanges)))
     }
 
-    /// Where each revision ends. A linearized file's first-page section also ends in "%%EOF" but is not a
-    /// revision of its own, so it is skipped.
+    /// Where each genuine revision ends.
+    /// - A linearized PDF's first-page section ends in "%%EOF" but is not a revision of its own, so it is skipped.
+    /// - An ISO 32000-1 §7.5.8.4 hybrid-reference PDF (exported by Microsoft Word, LibreOffice, etc.) appends a
+    ///   companion `xref 0 0 /XRefStm` trailer with a second "%%EOF" and zero new objects; both "%%EOF"s belong
+    ///   to the same single revision, so the earlier incomplete boundary is merged into the complete one.
     static func revisionEnds(in data: Data) -> [Int] {
         let marker = Array("%%EOF".utf8)
-        var ends: [Int] = []
+        var rawEnds: [Int] = []
         data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             var i = 0
             while i + marker.count <= bytes.count {
-                if bytes[i] == marker[0], Array(bytes[i..<i + marker.count]) == marker { ends.append(i + marker.count) }
+                if bytes[i] == marker[0], Array(bytes[i..<i + marker.count]) == marker { rawEnds.append(i + marker.count) }
                 i += 1
             }
         }
-        if let first = ends.first, ends.count > 1,
+        if let first = rawEnds.first, rawEnds.count > 1,
            data.prefix(first).range(of: Data("/Linearized".utf8)) != nil {
-            ends.removeFirst()
+            rawEnds.removeFirst()
         }
-        return ends
+        // Collapse hybrid-reference companion trailers (/XRefStm with zero indirect objects added).
+        var merged: [Int] = []
+        for end in rawEnds {
+            if let prev = merged.last {
+                let delta = data[prev..<end]
+                if !containsIndirectObject(delta), delta.range(of: Data("/XRefStm".utf8)) != nil {
+                    merged[merged.count - 1] = end
+                    continue
+                }
+            }
+            merged.append(end)
+        }
+        return merged
     }
 
-    private static func snapshot(_ document: PDFDocument) -> Snapshot {
+    private static let indirectObjectRegex = try! NSRegularExpression(pattern: "(?:^|[\\r\\n\\s])\\d+\\s+\\d+\\s+obj\\b")
+
+    /// True if a raw PDF byte slice declares at least one indirect object (`N G obj`).
+    static func containsIndirectObject(_ slice: Data.SubSequence) -> Bool {
+        guard let latin1 = String(data: Data(slice), encoding: .isoLatin1) else { return true }
+        let ns = latin1 as NSString
+        return indirectObjectRegex.firstMatch(in: latin1, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    static func snapshot(_ document: PDFDocument) -> Snapshot {
         var snapshot = Snapshot()
         for (key, value) in document.documentAttributes ?? [:] {
             guard let key = key as? String else { continue }
@@ -147,7 +171,7 @@ enum PDFHistory {
         }
     }
 
-    private static func compare(_ old: Snapshot, _ new: Snapshot, revision: Int, startingAt first: Int) -> [Change] {
+    static func compare(_ old: Snapshot, _ new: Snapshot, revision: Int?, startingAt first: Int) -> [Change] {
         var changes: [Change] = []
         func add(_ kind: Change.Kind, _ place: String, _ before: String?, _ after: String?, author: String? = nil, date: Date? = nil) {
             changes.append(Change(id: first + changes.count, kind: kind, revision: revision, place: place,

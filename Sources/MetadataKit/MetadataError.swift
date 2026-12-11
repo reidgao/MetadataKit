@@ -40,7 +40,43 @@ public enum MetadataError: LocalizedError, Equatable {
     public var errorDescription: String? { String(localized: message, bundle: Self.messages) }
 
     /// The bundle holding the translated messages.
-    static let messages = Bundle.module
+    ///
+    /// Resolves `MetadataKit_MetadataKit.bundle` safely instead of using SwiftPM's generated `Bundle.module`,
+    /// which calls `fatalError` if the app bundle is moved/replaced while running or if a standalone CLI binary
+    /// is invoked without the sidecar resource bundle. Falls back to `Bundle.main` (English default text).
+    static let messages: Bundle = loadMessageBundle()
+
+    private final class BundleAnchor {}
+
+    static func loadMessageBundle(from explicitCandidates: [URL?]? = nil) -> Bundle {
+        let bundleName = "MetadataKit_MetadataKit.bundle"
+        let candidates: [URL?]
+        if let explicitCandidates {
+            candidates = explicitCandidates
+        } else {
+            var list: [URL?] = []
+            #if DEBUG
+            if let override = ProcessInfo.processInfo.environment["PACKAGE_RESOURCE_BUNDLE_PATH"]
+                ?? ProcessInfo.processInfo.environment["PACKAGE_RESOURCE_BUNDLE_URL"] {
+                list.append(URL(fileURLWithPath: override))
+            }
+            #endif
+            list.append(contentsOf: [
+                Bundle.main.resourceURL,
+                Bundle(for: BundleAnchor.self).resourceURL,
+                Bundle(for: BundleAnchor.self).bundleURL.deletingLastPathComponent(),
+                Bundle.main.bundleURL,
+            ])
+            candidates = list
+        }
+        for candidate in candidates {
+            if let url = candidate?.appendingPathComponent(bundleName),
+               let bundle = Bundle(url: url) {
+                return bundle
+            }
+        }
+        return Bundle.main
+    }
 
     /// The message's key and English text; resolve it against `messages`.
     var message: String.LocalizationValue {

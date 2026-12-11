@@ -269,8 +269,8 @@ public enum MetadataFile {
             let parts = f.name.split(separator: ":", maxSplits: 1).map(String.init)
             if parts.count == 2, parts[0].hasPrefix("XMP") {
                 xmp.additions.append(f)
-            } else if parts.count == 1 || parts[0] == "PDF" {
-                sets.append(.set(tag: parts.last!, text: f.value))
+            } else if parts.count == 1 || parts[0] == "PDF", let tag = parts.last {
+                sets.append(.set(tag: tag, text: f.value))
             } else {
                 throw unsupported(parts[0])
             }
@@ -281,7 +281,7 @@ public enum MetadataFile {
             // ExifTool composes the new packet on a copy; only the packet itself is kept.
             let scratch = try scratchCopy(of: url, in: work, named: "xmp")
             var args = try ExifTool.arguments(xmp)
-            if !touchesToolkit(xmp) { args.append("-XMP-x:XMPToolkit=\(try await exiftool.fingerprints([url])[0].toolkit ?? "")") }
+            if !touchesToolkit(xmp) { args.append("-XMP-x:XMPToolkit=\(try await exiftool.fingerprints([url]).first?.toolkit ?? "")") }
             try await exiftool.write(scratch, arguments: args)
             packet = try await exiftool.xmp(scratch)
         }

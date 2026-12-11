@@ -120,11 +120,15 @@ enum Shapes {
         let session = LanguageModelSession(model: .default, instructions: instructions)
         // Greedy decoding: the most likely wording, the same each time, with the least room to drift from the facts.
         let options: GenerationOptions
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: maxTokens)
         } else {
             options = GenerationOptions(temperature: 0, maximumResponseTokens: maxTokens)
         }
+        #else
+        options = GenerationOptions(temperature: 0, maximumResponseTokens: maxTokens)
+        #endif
         var last: Content.PartiallyGenerated?
         for try await snapshot in session.streamResponse(to: prompt, generating: type, options: options) {
             try Task.checkCancellation()

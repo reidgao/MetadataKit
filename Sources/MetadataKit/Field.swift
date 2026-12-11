@@ -69,7 +69,7 @@ public struct NewField: Hashable, Sendable {
     }
 }
 
-public struct Changes: Sendable {
+public struct Changes: Equatable, Sendable {
     public var edits: [FieldID: String]
     public var deletions: Set<FieldID>
     public var additions: [NewField]

@@ -84,27 +84,51 @@ enum FileAttributes {
         case let a as [Any]: return a.map(describe).joined(separator: ", ")
         case let n as NSNumber: return n.stringValue
         case let d as Data: return "(Binary data \(d.count) bytes)"
-        case let d as [String: Any]: return d.keys.sorted().map { "\($0): \(describe(d[$0]!))" }.joined(separator: ", ")
+        case let d as [String: Any]: return d.sorted { $0.key < $1.key }.map { "\($0.key): \(describe($0.value))" }.joined(separator: ", ")
         default: return String(describing: plist)
         }
     }
 
     // MARK: Writing
 
+    private static func createBackupDirectory() throws -> URL {
+        let fm = FileManager.default
+        let token = UUID().uuidString
+        var roots: [URL] = []
+        if let custom = ProcessInfo.processInfo.environment["METADATA_BACKUP_DIR"], !custom.isEmpty {
+            roots.append(URL(fileURLWithPath: custom))
+        }
+        // Kept outside the purgeable temporary folder when writable so a crash mid-write never loses the original.
+        if let support = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true) {
+            roots.append(support.appendingPathComponent("Metadata/Backups"))
+        }
+        roots.append(fm.temporaryDirectory.appendingPathComponent("MetadataBackups"))
+
+        var lastError: Error?
+        for root in roots {
+            let dir = root.appendingPathComponent(token)
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                return dir
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? MetadataError.unreadable(detail: "Unable to create safety backup directory.")
+    }
+
     /// Replaces the contents of `url` with those of `source` in place, then restores the timestamps.
     static func overwrite(_ url: URL, with source: URL, times: Times) throws {
         let fm = FileManager.default
-        // Kept outside the purgeable temporary folder so a crash mid-write never loses the original.
-        let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let backupDir = support.appendingPathComponent("Metadata/Backups/\(UUID().uuidString)")
-        try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        let backupDir = try createBackupDirectory()
         let backup = backupDir.appendingPathComponent(url.lastPathComponent)
         try fm.copyItem(at: url, to: backup)
 
         var coordinatorError: NSError?
         var writeError: Error?
         var keepBackup = false
-        NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinatorError) { target in
+        var coordinated = false
+        func performWrite(into target: URL) {
             do {
                 try copyContents(of: source, into: target, times: times)
             } catch {
@@ -114,6 +138,16 @@ enum FileAttributes {
                     writeError = MetadataError.originalKept(path: backup.path, reason: error.localizedDescription)
                 }
             }
+        }
+        NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinatorError) { target in
+            coordinated = true
+            performWrite(into: target)
+        }
+        // In restricted CLI sandboxes where filecoordinationd is unreachable, NSFileCoordinator fails
+        // before invoking the accessor; fall back to direct backup-guarded overwrite.
+        if !coordinated, coordinatorError != nil {
+            coordinatorError = nil
+            performWrite(into: url)
         }
         if !keepBackup { try? fm.removeItem(at: backupDir) }
         if let error = writeError ?? coordinatorError { throw error }

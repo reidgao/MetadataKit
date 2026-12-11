@@ -69,6 +69,62 @@ import Testing
         }
     }
 
+    // Commands reach the long-lived ExifTool process one argument per line, so values and paths
+    // that a line-based protocol would mangle have to arrive intact.
+
+    @Test func valuesWithLineBreaksAndBackslashesArriveIntact() async throws {
+        let url = try Support.copy("ExifTool.jpg")
+        let text = "first line\nsecond \\n line\r\nC:\\Users\\name # not a comment"
+        try await MetadataFile.save(url, changes: [FieldID(group: "XMP-dc", name: "Description"): text], exiftool: Support.exiftool)
+        let s = try await MetadataFile.load(url, exiftool: Support.exiftool)
+        #expect(Support.value(s, "Description", group: "XMP-dc") == text)
+    }
+
+    @Test func readsFilesWhoseNamesLookLikeArgumentSyntax() async throws {
+        for name in ["  #[CSTR] leading.jpg", "-execute7.jpg", "back\\slash = x.jpg"] {
+            let url = try Support.copy("ExifTool.jpg", as: name)
+            let s = try await MetadataFile.load(url, exiftool: Support.exiftool)
+            #expect(Support.value(s, "FileType") == "JPEG", "\(name)")
+        }
+    }
+
+    @Test func concurrentCommandsGetTheirOwnAnswers() async throws {
+        let exiftool = ExifTool(script: Support.exiftoolScript)
+        let files = ["PDF.pdf", "ExifTool.jpg"]
+        let types = try await withThrowingTaskGroup(of: (Int, String?).self) { group in
+            for k in 0..<12 {
+                group.addTask {
+                    let s = try await MetadataFile.load(Support.fixture(files[k % 2]), exiftool: exiftool)
+                    return (k, Support.value(s, "FileType"))
+                }
+            }
+            return try await group.reduce(into: [Int: String?]()) { $0[$1.0] = $1.1 }
+        }
+        for k in 0..<12 { #expect(types[k] == (k % 2 == 0 ? "PDF" : "JPEG")) }
+    }
+
+    @Test func aFailedCommandDoesNotPoisonTheNext() async throws {
+        let exiftool = ExifTool(script: Support.exiftoolScript)
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).jpg")
+        await #expect(throws: MetadataError.self) { try await exiftool.read(missing) }
+        #expect(try await exiftool.read(Support.fixture("ExifTool.jpg")).contains { $0.id.name == "FileType" })
+    }
+
+    @Test func embeddedBinaryComesBackByteForByte() async throws {
+        let url = Support.fixture("ExifTool.jpg")
+        let direct = Process()
+        direct.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        direct.arguments = [Support.exiftoolScript.path, "-b", "-ThumbnailImage", url.path]
+        let pipe = Pipe()
+        direct.standardOutput = pipe
+        direct.standardError = FileHandle.nullDevice
+        try direct.run()
+        let expected = pipe.fileHandleForReading.readDataToEndOfFile()
+        direct.waitUntilExit()
+        try #require(!expected.isEmpty)
+        #expect(await Support.exiftool.binary(url, tag: "ThumbnailImage") == expected)
+    }
+
     private func stripped(_ url: URL) async throws -> Data {
         let copy = try Support.copy(url.lastPathComponent)
         try FileManager.default.removeItem(at: copy)

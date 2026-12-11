@@ -1,0 +1,583 @@
+import Foundation
+import MetadataKit
+
+/// Command-line interface for MetadataKit:
+///   metadata audit <file> [--json] [--fail-on-findings]
+///   metadata clean <file> [--preset social|legal|studio|all] [--output <file-or-dir>] [--cert <report.pdf|report.json>] [--dry-run] [--json]
+///   metadata diff <file1> <file2> [--json]
+///   metadata timeshift <file> --seconds <signed-seconds> [--dry-run] [--json]
+///   metadata --version
+@main
+struct MetadataCLI {
+    private static let fallbackVersion = "1.3.3"
+
+    struct ParsedArgs {
+        let positionals: [String]
+        let flags: Set<String>
+        let options: [String: String]
+    }
+
+    enum CLIError: LocalizedError {
+        case usage(String)
+        case invalidOption(String)
+        case missingValue(String)
+        case invalidPreset(String)
+        case invalidSeconds(String)
+        case invalidOutputPath(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .usage(let msg): msg
+            case .invalidOption(let flag): "Unknown option: \(flag)"
+            case .missingValue(let flag): "Missing value for option: \(flag)"
+            case .invalidPreset(let value): "Unknown preset '\(value)'. Expected one of: social, legal, studio, all."
+            case .invalidSeconds(let value): "Invalid --seconds value '\(value)'. Expected a finite signed number (e.g. 3600 or -1800)."
+            case .invalidOutputPath(let path): "Invalid output path: \(path)"
+            }
+        }
+    }
+
+    static func main() async {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard let cmd = args.first else {
+            printUsage()
+            Foundation.exit(1)
+        }
+        switch cmd {
+        case "-h", "--help", "help":
+            printUsage()
+            return
+        case "-v", "--version", "version":
+            print("metadata \(cliVersion())")
+            return
+        default:
+            break
+        }
+
+        let exiftool = ExifTool(script: locateExifTool())
+        do {
+            let tail = Array(args.dropFirst())
+            switch cmd {
+            case "audit":
+                let exitCode = try await runAudit(tail, exiftool: exiftool)
+                if exitCode != 0 { Foundation.exit(exitCode) }
+            case "clean":
+                try await runClean(tail, exiftool: exiftool)
+            case "diff":
+                try await runDiff(tail, exiftool: exiftool)
+            case "timeshift":
+                try await runTimeShift(tail, exiftool: exiftool)
+            default:
+                fputs("Unknown command: \(cmd)\n\n", stderr)
+                printUsage(toStderr: true)
+                Foundation.exit(1)
+            }
+        } catch {
+            fputs("error: \(error.localizedDescription)\n", stderr)
+            Foundation.exit(1)
+        }
+    }
+
+    private static func cliVersion() -> String {
+        let executableURL = resolvedExecutableURL()
+        // When embedded in a macOS bundle (<App>.app/Contents/MacOS/metadata), read CFBundleShortVersionString.
+        let infoPlist = executableURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Info.plist")
+        if let data = try? Data(contentsOf: infoPlist),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let version = plist["CFBundleShortVersionString"] as? String,
+           !version.isEmpty {
+            return version
+        }
+        return fallbackVersion
+    }
+
+    private static func resolvedExecutableURL() -> URL {
+        let raw = CommandLine.arguments.first ?? "metadata"
+        let url: URL
+        if raw.contains("/") {
+            url = URL(fileURLWithPath: raw)
+        } else {
+            // Resolve through PATH if invoked as bare binary name.
+            let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? ""
+            let found = pathEnv
+                .split(separator: ":")
+                .map { URL(fileURLWithPath: String($0)).appendingPathComponent(raw) }
+                .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+            url = found ?? URL(fileURLWithPath: raw)
+        }
+        return url.resolvingSymlinksInPath()
+    }
+
+    private static func locateExifTool() -> URL {
+        let fm = FileManager.default
+        if let env = ProcessInfo.processInfo.environment["METADATA_EXIFTOOL"], !env.isEmpty {
+            return URL(fileURLWithPath: env)
+        }
+        let execDir = resolvedExecutableURL().deletingLastPathComponent()
+        let contentsDir = execDir.deletingLastPathComponent()
+        let candidates: [URL] = [
+            // Bundled inside <Any>.app/Contents/Resources/exiftool/exiftool
+            contentsDir.appendingPathComponent("Resources/exiftool/exiftool"),
+            // Adjacent to standalone CLI binary
+            execDir.appendingPathComponent("exiftool/exiftool"),
+            execDir.appendingPathComponent("Vendor/exiftool/exiftool"),
+            URL(fileURLWithPath: "/opt/homebrew/bin/exiftool"),
+            URL(fileURLWithPath: "/usr/local/bin/exiftool"),
+        ]
+        for candidate in candidates where fm.isExecutableFile(atPath: candidate.path) {
+            return candidate
+        }
+        return URL(fileURLWithPath: "/opt/homebrew/bin/exiftool")
+    }
+
+    private static func parse(
+        _ args: [String],
+        booleanFlags: Set<String>,
+        valueOptions: Set<String>
+    ) throws -> ParsedArgs {
+        var positionals: [String] = []
+        var flags: Set<String> = []
+        var options: [String: String] = [:]
+        var i = 0
+        var stopParsingFlags = false
+
+        while i < args.count {
+            let arg = args[i]
+            if stopParsingFlags {
+                positionals.append(arg)
+                i += 1
+                continue
+            }
+            if arg == "--" {
+                stopParsingFlags = true
+                i += 1
+                continue
+            }
+            if arg == "-h" || arg == "--help" {
+                flags.insert("--help")
+                i += 1
+                continue
+            }
+            if arg.hasPrefix("--"), let eqIdx = arg.firstIndex(of: "=") {
+                let key = String(arg[..<eqIdx])
+                let val = String(arg[arg.index(after: eqIdx)...])
+                guard valueOptions.contains(key) else {
+                    throw CLIError.invalidOption(key)
+                }
+                options[key] = val
+                i += 1
+                continue
+            }
+            if booleanFlags.contains(arg) {
+                flags.insert(arg)
+                i += 1
+                continue
+            }
+            if valueOptions.contains(arg) {
+                guard i + 1 < args.count else {
+                    throw CLIError.missingValue(arg)
+                }
+                options[arg] = args[i + 1]
+                i += 2
+                continue
+            }
+            if arg.hasPrefix("-") && arg != "-" {
+                throw CLIError.invalidOption(arg)
+            }
+            positionals.append(arg)
+            i += 1
+        }
+        return ParsedArgs(positionals: positionals, flags: flags, options: options)
+    }
+
+    private static func resolveOutputURL(raw: String, source: URL) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CLIError.invalidOutputPath(raw)
+        }
+        let candidate = URL(fileURLWithPath: trimmed)
+        var isDir: ObjCBool = false
+        let existsAsDir = FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir) && isDir.boolValue
+        let target: URL
+        if trimmed.hasSuffix("/") || existsAsDir {
+            let baseName = source.lastPathComponent
+            guard !baseName.isEmpty, baseName != ".", baseName != ".." else {
+                throw CLIError.invalidOutputPath(raw)
+            }
+            target = candidate.appendingPathComponent(baseName)
+        } else {
+            target = candidate
+        }
+        let finalName = target.lastPathComponent
+        guard !finalName.isEmpty, finalName != ".", finalName != ".." else {
+            throw CLIError.invalidOutputPath(raw)
+        }
+        return target
+    }
+
+    private static func printUsage(toStderr: Bool = false) {
+        let text = """
+        metadata — local file metadata audit, sanitization, diff & timestamp CLI
+
+        USAGE:
+          metadata audit <file> [--json] [--fail-on-findings]
+          metadata clean <file> [--preset social|legal|studio|all] [--output <file-or-dir>] [--cert <report.pdf|report.json>] [--dry-run] [--json]
+          metadata diff <file1> <file2> [--json]
+          metadata timeshift <file> --seconds <signed-seconds> [--dry-run] [--json]
+          metadata --version
+
+        PRESETS:
+          social   Strip GPS, camera/device serials, software, origin, embedded thumbnails & unique IDs
+          legal    Strip author/people, software, origin, edit history, unique IDs & PDF/Word revisions
+          studio   Strip GPS, device serials, origin, previews & unique IDs (keep copyright & camera credits)
+          all      Strip every writable metadata field and recoverable document revision history (default)
+
+        EXIT CODES:
+          0  Success (clean or completed)
+          1  Usage or runtime error
+          2  Privacy findings, hidden revisions, or fake redactions detected (with `audit --fail-on-findings`)
+
+        ENVIRONMENT:
+          METADATA_EXIFTOOL  Optional path to an exiftool executable (auto-detected if omitted)
+        """
+        if toStderr {
+            fputs(text + "\n", stderr)
+        } else {
+            print(text)
+        }
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
+    private static func runAudit(_ args: [String], exiftool: ExifTool) async throws -> Int32 {
+        let parsed = try parse(args, booleanFlags: ["--json", "--fail-on-findings"], valueOptions: [])
+        if parsed.flags.contains("--help") {
+            print("usage: metadata audit <file> [--json] [--fail-on-findings]")
+            return 0
+        }
+        guard let filePath = parsed.positionals.first, parsed.positionals.count == 1 else {
+            throw CLIError.usage("usage: metadata audit <file> [--json] [--fail-on-findings]")
+        }
+        let asJSON = parsed.flags.contains("--json")
+        let failOnFindings = parsed.flags.contains("--fail-on-findings")
+        let url = URL(fileURLWithPath: filePath)
+        let sections = try await MetadataFile.load(url, exiftool: exiftool)
+        let findings = Findings.analyze(sections)
+        let history = ChangeHistory.read(url)
+        let fakeRedactions = FakeRedactionDetector.detect(in: url)
+        let previewField = sections.flatMap(\.fields).first {
+            $0.kind == .binary && ["ThumbnailImage", "PreviewImage", "Thumbnail", "JpgFromRaw"].contains($0.id.name)
+        }
+        let previewData: Data? = if let previewField {
+            await MetadataFile.embeddedImage(url, field: previewField, exiftool: exiftool)
+        } else {
+            nil
+        }
+        let auth = AuthenticityAnalyzer.analyze(
+            url: url, sections: sections, history: history,
+            embeddedPreview: previewData, fakeRedactions: fakeRedactions
+        )
+        let revisions = history?.revisions ?? 1
+        let hasRisks = !findings.isEmpty || revisions > 1 || !fakeRedactions.isEmpty
+
+        if asJSON {
+            struct Payload: Encodable {
+                let file: String
+                let path: String
+                let findings: [SanitizationCertificate.FindingSummary]
+                let revisions: Int
+                let historyChanges: Int
+                let fakeRedactions: [FakeRedactionFinding]
+                let authenticity: [AuthenticitySignal]
+                let hasC2PA: Bool
+                let aiGenerator: String?
+                let hasRisks: Bool
+            }
+            let payload = Payload(
+                file: url.lastPathComponent,
+                path: url.path,
+                findings: SanitizationCertificate.summarize(findings),
+                revisions: revisions,
+                historyChanges: history?.changes.count ?? 0,
+                fakeRedactions: fakeRedactions,
+                authenticity: auth.signals,
+                hasC2PA: auth.hasC2PA,
+                aiGenerator: auth.aiGenerator,
+                hasRisks: hasRisks
+            )
+            print(try encodeJSON(payload))
+        } else {
+            print("Audit: \(url.lastPathComponent)")
+            print("  Privacy findings: \(findings.count) categories")
+            for f in findings {
+                print("    - [\(f.kind.rawValue)] \(f.values.prefix(2).joined(separator: ", "))")
+            }
+            if let history, history.revisions > 1 || !history.changes.isEmpty {
+                print("  History: \(history.revisions) revision(s), \(history.changes.count) recorded change(s)")
+            }
+            if !fakeRedactions.isEmpty {
+                print("  FAKE REDACTIONS: \(fakeRedactions.count) region(s)")
+                for fr in fakeRedactions {
+                    print("    - Page \(fr.page): “\(fr.coveredText)”")
+                }
+            }
+            if !auth.signals.isEmpty {
+                print("  Authenticity signals:")
+                for s in auth.signals {
+                    print("    - [\(s.severity.rawValue.uppercased())] \(s.title): \(s.detail)")
+                }
+            }
+        }
+
+        return (failOnFindings && hasRisks) ? 2 : 0
+    }
+
+    private static func runClean(_ args: [String], exiftool: ExifTool) async throws {
+        let parsed = try parse(
+            args,
+            booleanFlags: ["--dry-run", "--json"],
+            valueOptions: ["--preset", "--output", "--cert"]
+        )
+        if parsed.flags.contains("--help") {
+            print("usage: metadata clean <file> [--preset social|legal|studio|all] [--output <file-or-dir>] [--cert <report.pdf|report.json>] [--dry-run] [--json]")
+            return
+        }
+        guard let filePath = parsed.positionals.first, parsed.positionals.count == 1 else {
+            throw CLIError.usage("usage: metadata clean <file> [--preset social|legal|studio|all] [--output <file-or-dir>] [--cert <report.pdf|report.json>] [--dry-run] [--json]")
+        }
+        let presetArg = parsed.options["--preset"] ?? "all"
+        let preset: SanitizePreset
+        switch presetArg.lowercased() {
+        case "social", "socialsafe": preset = .socialSafe
+        case "legal", "legalclean": preset = .legalClean
+        case "studio", "studiodelivery": preset = .studioDelivery
+        case "all", "stripall": preset = .stripAll
+        default: throw CLIError.invalidPreset(presetArg)
+        }
+
+        let dryRun = parsed.flags.contains("--dry-run")
+        let asJSON = parsed.flags.contains("--json")
+        let source = URL(fileURLWithPath: filePath)
+        let destination: URL = if let rawOutput = parsed.options["--output"] {
+            try resolveOutputURL(raw: rawOutput, source: source)
+        } else {
+            source
+        }
+        let certPath = parsed.options["--cert"]
+
+        let beforeSections = try await MetadataFile.load(source, exiftool: exiftool)
+        let beforeHistory = ChangeHistory.read(source)
+        let plan = BatchPlanner.planPreset(url: source, sections: beforeSections, history: beforeHistory, preset: preset)
+
+        if dryRun {
+            if asJSON {
+                struct DryRunPayload: Encodable {
+                    let source: String
+                    let destination: String
+                    let preset: String
+                    let dryRun: Bool
+                    let plannedFieldRemovals: Int
+                    let plannedHistoryScrub: Bool
+                    let fieldsToRemove: [String]
+                }
+                let fields = plan.changes.deletions.map { "\($0.group):\($0.name)" }.sorted()
+                print(try encodeJSON(DryRunPayload(
+                    source: source.path,
+                    destination: destination.path,
+                    preset: preset.rawValue,
+                    dryRun: true,
+                    plannedFieldRemovals: plan.removalCount,
+                    plannedHistoryScrub: plan.removesHistory,
+                    fieldsToRemove: fields
+                )))
+            } else {
+                print("Dry run for \(source.lastPathComponent) -> \(destination.path) using preset '\(preset.rawValue)'")
+                print("  Would remove \(plan.removalCount) field(s), historyScrub=\(plan.removesHistory)")
+                for fieldID in plan.changes.deletions.sorted(by: { "\($0.group):\($0.name)" < "\($1.group):\($1.name)" }) {
+                    print("    - \(fieldID.group):\(fieldID.name)")
+                }
+                if certPath != nil {
+                    print("  Note: certificate is not written during --dry-run.")
+                }
+            }
+            return
+        }
+
+        let before = try SanitizationCertificate.Audit(
+            of: source,
+            findings: Findings.analyze(beforeSections),
+            revisionCount: beforeHistory?.revisions ?? 1,
+            fakeRedactionCount: FakeRedactionDetector.detect(in: source).count
+        )
+
+        let remainingFields: [FieldID]
+        if destination.standardizedFileURL == source.standardizedFileURL {
+            remainingFields = try await MetadataFile.save(source, plan.changes, exiftool: exiftool)
+        } else {
+            remainingFields = try await MetadataFile.exportCleanCopy(from: source, to: destination, changes: plan.changes, exiftool: exiftool)
+        }
+
+        var verifiedClean: Bool?
+        var writtenCertPath: String?
+        if let certPath {
+            let cert = SanitizationCertificate(
+                fileName: destination.lastPathComponent,
+                before: before,
+                after: try await .read(destination, exiftool: exiftool),
+                removedFieldCount: plan.removalCount,
+                historyScrubbed: plan.removesHistory
+            )
+            let certURL = URL(fileURLWithPath: certPath)
+            try FileManager.default.createDirectory(at: certURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if certURL.pathExtension.lowercased() == "pdf" {
+                try cert.renderPDF().write(to: certURL)
+            } else {
+                try cert.encodeJSON().write(to: certURL)
+            }
+            verifiedClean = cert.verifiedClean
+            writtenCertPath = certURL.path
+        }
+
+        if asJSON {
+            struct CleanPayload: Encodable {
+                let source: String
+                let destination: String
+                let preset: String
+                let dryRun: Bool
+                let removedFieldCount: Int
+                let historyScrubbed: Bool
+                let remainingReadOnlyFields: [String]
+                let certificatePath: String?
+                let verifiedClean: Bool?
+            }
+            print(try encodeJSON(CleanPayload(
+                source: source.path,
+                destination: destination.path,
+                preset: preset.rawValue,
+                dryRun: false,
+                removedFieldCount: plan.removalCount,
+                historyScrubbed: plan.removesHistory,
+                remainingReadOnlyFields: remainingFields.map { "\($0.group):\($0.name)" },
+                certificatePath: writtenCertPath,
+                verifiedClean: verifiedClean
+            )))
+        } else {
+            if let writtenCertPath, let verifiedClean {
+                print("Certificate written to \(writtenCertPath) (verifiedClean=\(verifiedClean))")
+            }
+            print("Cleaned \(destination.path) using preset '\(preset.rawValue)' (\(plan.removalCount) fields, historyScrubbed=\(plan.removesHistory)).")
+        }
+    }
+
+    private static func runDiff(_ args: [String], exiftool: ExifTool) async throws {
+        let parsed = try parse(args, booleanFlags: ["--json"], valueOptions: [])
+        if parsed.flags.contains("--help") {
+            print("usage: metadata diff <file1> <file2> [--json]")
+            return
+        }
+        guard parsed.positionals.count == 2 else {
+            throw CLIError.usage("usage: metadata diff <file1> <file2> [--json]")
+        }
+        let leftURL = URL(fileURLWithPath: parsed.positionals[0])
+        let rightURL = URL(fileURLWithPath: parsed.positionals[1])
+        let left = try await MetadataFile.load(leftURL, exiftool: exiftool)
+        let right = try await MetadataFile.load(rightURL, exiftool: exiftool)
+        let summary = MetadataDiff.compare(left: left, right: right)
+
+        if parsed.flags.contains("--json") {
+            struct DiffRowPayload: Encodable {
+                let kind: String
+                let group: String
+                let name: String
+                let leftValue: String?
+                let rightValue: String?
+            }
+            struct DiffPayload: Encodable {
+                let left: String
+                let right: String
+                let differenceCount: Int
+                let changedCount: Int
+                let onlyLeftCount: Int
+                let onlyRightCount: Int
+                let sameCount: Int
+                let differences: [DiffRowPayload]
+            }
+            let diffs = summary.rows.filter { $0.kind != .same }.map {
+                DiffRowPayload(kind: $0.kind.rawValue, group: $0.group, name: $0.name, leftValue: $0.leftValue, rightValue: $0.rightValue)
+            }
+            print(try encodeJSON(DiffPayload(
+                left: leftURL.path,
+                right: rightURL.path,
+                differenceCount: summary.differenceCount,
+                changedCount: summary.changedCount,
+                onlyLeftCount: summary.onlyLeftCount,
+                onlyRightCount: summary.onlyRightCount,
+                sameCount: summary.sameCount,
+                differences: diffs
+            )))
+            return
+        }
+
+        print("Differences: \(summary.differenceCount) (changed=\(summary.changedCount), onlyLeft=\(summary.onlyLeftCount), onlyRight=\(summary.onlyRightCount), same=\(summary.sameCount))")
+        for row in summary.rows where row.kind != .same {
+            print("  [\(row.kind.rawValue)] \(row.group):\(row.name)  |  \(row.leftValue ?? "—")  ->  \(row.rightValue ?? "—")")
+        }
+    }
+
+    private static func runTimeShift(_ args: [String], exiftool: ExifTool) async throws {
+        let parsed = try parse(args, booleanFlags: ["--dry-run", "--json"], valueOptions: ["--seconds"])
+        if parsed.flags.contains("--help") {
+            print("usage: metadata timeshift <file> --seconds <signed-seconds> [--dry-run] [--json]")
+            return
+        }
+        guard let filePath = parsed.positionals.first, parsed.positionals.count == 1,
+              let secStr = parsed.options["--seconds"] else {
+            throw CLIError.usage("usage: metadata timeshift <file> --seconds <signed-seconds> [--dry-run] [--json]")
+        }
+        guard let seconds = Double(secStr), seconds.isFinite else {
+            throw CLIError.invalidSeconds(secStr)
+        }
+        let dryRun = parsed.flags.contains("--dry-run")
+        let asJSON = parsed.flags.contains("--json")
+        let url = URL(fileURLWithPath: filePath)
+        let offset = TimeShiftOffset(seconds: seconds)
+        let sections = try await MetadataFile.load(url, exiftool: exiftool)
+        let plan = MetadataTimeShift.plan(url: url, sections: sections, offset: offset)
+
+        if !dryRun && !plan.isEmpty {
+            _ = try await MetadataFile.save(url, plan.changes, exiftool: exiftool)
+        }
+
+        if asJSON {
+            struct TimeShiftPayload: Encodable {
+                let file: String
+                let offsetSeconds: Double
+                let offsetFormatted: String
+                let dryRun: Bool
+                let shiftedCount: Int
+            }
+            print(try encodeJSON(TimeShiftPayload(
+                file: url.path,
+                offsetSeconds: seconds,
+                offsetFormatted: offset.formatted,
+                dryRun: dryRun,
+                shiftedCount: plan.editCount
+            )))
+            return
+        }
+
+        guard !plan.isEmpty else {
+            print("No editable timestamps shifted.")
+            return
+        }
+        let verb = dryRun ? "Would shift" : "Shifted"
+        print("\(verb) \(plan.editCount) timestamp(s) by \(offset.formatted) in \(url.lastPathComponent).")
+    }
+}

@@ -490,7 +490,7 @@ private final class XMLText {
         text = NSMutableString(string: s)
     }
 
-    var bytes: [UInt8] { bom + Array((text as String).data(using: encoding)!) }
+    var bytes: [UInt8] { bom + Array((text as String).data(using: encoding) ?? Data()) }
 
     private func regex(_ pattern: String) -> NSRegularExpression {
         try! NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators])

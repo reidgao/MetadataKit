@@ -2,7 +2,15 @@ import Foundation
 
 /// Runs the bundled ExifTool (a Perl script) for every format it can read and write.
 public actor ExifTool {
+    private typealias Output = ExifToolProcess.Output
+
+    /// Enough to keep a batch moving without holding many idle Perl interpreters.
+    private static let maxProcesses = 4
+
     private let script: URL
+    /// Long-lived ExifTool processes, started on demand, and how many commands each is running.
+    private var processes: [ExifToolProcess] = []
+    private var commandsInFlight: [ObjectIdentifier: Int] = [:]
     private var writableNames: Set<String>?
     /// Whether ExifTool accepts "Group:Tag" (or "Group:all" for removing a group) for writing, by pair.
     private var writablePairs: [String: Bool] = [:]
@@ -165,12 +173,29 @@ public actor ExifTool {
             .map { $0.replacingOccurrences(of: "Error: ", with: "").replacingOccurrences(of: "Warning: ", with: "") }
     }
 
-    private struct Output { var out: Data; var err: Data; var status: Int32 }
-
+    /// Runs an ExifTool command on a long-lived process: an idle one, a new one while fewer than
+    /// `maxProcesses` exist, otherwise the one with the shortest queue.
     private func run(_ args: [String]) async throws -> Output {
-        try await perl([script.path] + args)
+        guard FileManager.default.fileExists(atPath: script.path) else {
+            throw MetadataError.exiftool("ExifTool script not found at \(script.path).")
+        }
+        let process = claimProcess()
+        let key = ObjectIdentifier(process)
+        commandsInFlight[key, default: 0] += 1
+        defer { commandsInFlight[key, default: 1] -= 1 }
+        return try await process.run(args)
     }
 
+    private func claimProcess() -> ExifToolProcess {
+        func load(_ process: ExifToolProcess) -> Int { commandsInFlight[ObjectIdentifier(process), default: 0] }
+        if let idle = processes.first(where: { load($0) == 0 }) { return idle }
+        if processes.count >= Self.maxProcesses, let least = processes.min(by: { load($0) < load($1) }) { return least }
+        let added = ExifToolProcess(script: script)
+        processes.append(added)
+        return added
+    }
+
+    /// Runs Perl once, for the checks that use ExifTool's library without its command line.
     private func perl(_ args: [String]) async throws -> Output {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global().async {

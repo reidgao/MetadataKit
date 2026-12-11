@@ -165,7 +165,7 @@ enum WordCleaner {
                 element.removeChild(at: index)
             } else if unwrapped.contains(name) {
                 clean(child)
-                let content = (child.children ?? []).map { $0.copy() as! XMLNode }
+                let content = (child.children ?? []).compactMap { $0.copy() as? XMLNode }
                 element.removeChild(at: index)
                 // An empty marker (a paragraph mark that was inserted) has no content to keep.
                 element.insertChildren(content, at: index)

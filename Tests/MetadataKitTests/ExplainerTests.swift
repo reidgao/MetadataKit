@@ -41,11 +41,15 @@ import Testing
 
     /// Decides between a shorter retry, an English retry and a message; checkable without the model.
     @Test func errorsAreClassified() throws {
-        guard #available(macOS 27.0, *) else { return }
-        #expect(Explainer.classify(LanguageModelError.contextSizeExceeded(.init(contextSize: 4096, tokenCount: 5000, debugDescription: ""))) == .tooLong)
-        #expect(Explainer.classify(LanguageModelError.unsupportedLanguageOrLocale(.init(languageCode: "zh", debugDescription: ""))) == .language)
-        #expect(Explainer.classify(LanguageModelError.refusal(.init(explanation: "", debugDescription: ""))) == .refused)
-        #expect(Explainer.classify(LanguageModelError.rateLimited(.init(resetDate: nil, debugDescription: ""))) == .busy)
+        guard #available(macOS 26.0, *) else { return }
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) {
+            #expect(Explainer.classify(LanguageModelError.contextSizeExceeded(.init(contextSize: 4096, tokenCount: 5000, debugDescription: ""))) == .tooLong)
+            #expect(Explainer.classify(LanguageModelError.unsupportedLanguageOrLocale(.init(languageCode: "zh", debugDescription: ""))) == .language)
+            #expect(Explainer.classify(LanguageModelError.refusal(.init(explanation: "", debugDescription: ""))) == .refused)
+            #expect(Explainer.classify(LanguageModelError.rateLimited(.init(resetDate: nil, debugDescription: ""))) == .busy)
+        }
+        #endif
         let context = LanguageModelSession.GenerationError.Context(debugDescription: "")
         #expect(Explainer.classify(LanguageModelSession.GenerationError.exceededContextWindowSize(context)) == .tooLong)
         #expect(Explainer.classify(LanguageModelSession.GenerationError.unsupportedLanguageOrLocale(context)) == .language)

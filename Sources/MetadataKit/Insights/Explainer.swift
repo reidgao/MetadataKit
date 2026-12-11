@@ -377,6 +377,7 @@ public enum Explainer {
             }
         }
         guard #available(macOS 26.0, *) else { return .other }
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             if let e = error as? LanguageModelError {
                 switch e {
@@ -390,6 +391,7 @@ public enum Explainer {
             if let e = error as? SystemLanguageModel.Error, case .assetsUnavailable = e { return .notReady }
             if let e = error as? LanguageModelSession.Error, case .concurrentRequests = e { return .busy }
         }
+        #endif
         if let e = error as? LanguageModelSession.GenerationError {
             switch e {
             case .exceededContextWindowSize: return .tooLong

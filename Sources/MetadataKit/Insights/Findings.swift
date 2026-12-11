@@ -3,7 +3,7 @@ import Foundation
 /// Something in the metadata a person may not want to share, found by fixed rules so it works
 /// without Apple Intelligence and can be tested.
 public struct Finding: Identifiable, Hashable, Sendable {
-    public enum Kind: String, CaseIterable, Sendable {
+    public enum Kind: String, CaseIterable, Codable, Sendable {
         case location, people, device, software, origin, history, preview, identifiers
     }
 
@@ -128,11 +128,12 @@ public enum GeoCoordinate {
         return GeoPoint(latitude: lat, longitude: lon)
     }
 
+    private static let componentRegex = try! NSRegularExpression(
+        pattern: "^\\s*(-?[\\d.]+)(?:\\s*deg\\s*([\\d.]+)'(?:\\s*([\\d.]+)\")?)?\\s*([NSEW])?\\s*$")
+
     public static func component(_ text: String) -> Double? {
-        let re = try! NSRegularExpression(
-            pattern: "^\\s*(-?[\\d.]+)(?:\\s*deg\\s*([\\d.]+)'(?:\\s*([\\d.]+)\")?)?\\s*([NSEW])?\\s*$")
         let ns = text as NSString
-        guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let m = componentRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
         func part(_ k: Int) -> String? { m.range(at: k).location == NSNotFound ? nil : ns.substring(with: m.range(at: k)) }
         guard let d = Double(part(1)!) else { return nil }
         var v = abs(d) + (Double(part(2) ?? "0") ?? 0) / 60 + (Double(part(3) ?? "0") ?? 0) / 3600

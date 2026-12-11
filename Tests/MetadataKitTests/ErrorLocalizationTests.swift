@@ -57,4 +57,24 @@ struct ErrorLocalizationTests {
     @Test func exiftoolTextIsPassedThrough() {
         #expect(text(.exiftool("Warning: Bad IFD0 directory"), in: "de").hasSuffix("\nWarning: Bad IFD0 directory"))
     }
+
+    @Test func missingResourceBundleFallsBackGracefullyInsteadOfCrashing() {
+        let missing = URL(fileURLWithPath: "/nonexistent/deleted-app-bundle-\(UUID().uuidString)")
+        let fallback = MetadataError.loadMessageBundle(from: [missing])
+        #expect(fallback == Bundle.main)
+        let message = String(localized: MetadataError.signedPDF.message, bundle: fallback)
+        #expect(message.contains("digitally signed"))
+    }
+
+    @Test func missingExifToolScriptThrowsCleanMetadataError() async {
+        let missingTool = ExifTool(script: URL(fileURLWithPath: "/nonexistent/exiftool-\(UUID().uuidString)"))
+        do {
+            _ = try await missingTool.read(URL(fileURLWithPath: "/tmp/any.jpg"))
+            Issue.record("Expected MetadataError.exiftool when script path is missing")
+        } catch let error as MetadataError {
+            #expect(error.errorDescription?.contains("ExifTool") == true)
+        } catch {
+            Issue.record("Unexpected error type: \(error)")
+        }
+    }
 }
