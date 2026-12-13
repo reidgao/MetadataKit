@@ -219,7 +219,8 @@ enum OOXML {
                 || (change.group.isEmpty && resolve(name, core: currentCore, app: currentApp) == nil)
             if isCustom {
                 if let value = change.value {
-                    try part(.custom, creating: true)!.setCustom(name: name, value: value)
+                    guard let custom = try part(.custom, creating: true) else { throw MetadataError.noPlaceToStore(field: name) }
+                    try custom.setCustom(name: name, value: value)
                 } else if let p = try part(.custom, creating: false) {
                     try p.removeCustom(name: name)
                 }
@@ -482,7 +483,7 @@ private final class XMLText {
             throw MetadataError.unsupportedStructure(detail: "XML encoding")
         }
         if encoding == .utf8,
-           let m = try! NSRegularExpression(pattern: "^\\s*<\\?xml[^>]*encoding\\s*=\\s*[\"']([^\"']+)[\"']")
+           let m = try NSRegularExpression(pattern: "^\\s*<\\?xml[^>]*encoding\\s*=\\s*[\"']([^\"']+)[\"']")
                .firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) {
             let declared = (s as NSString).substring(with: m.range(at: 1))
             if declared.lowercased() != "utf-8" { throw MetadataError.unsupportedStructure(detail: "XML encoding \(declared)") }
@@ -492,14 +493,14 @@ private final class XMLText {
 
     var bytes: [UInt8] { bom + Array((text as String).data(using: encoding) ?? Data()) }
 
-    private func regex(_ pattern: String) -> NSRegularExpression {
-        try! NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators])
+    private func regex(_ pattern: String) throws -> NSRegularExpression {
+        try NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators])
     }
 
     private var whole: NSRange { NSRange(location: 0, length: text.length) }
 
     private func rootTag() throws -> (range: NSRange, name: String, prefix: String) {
-        let re = regex("<(?![?!])(?:([\\w.-]+):)?([\\w.-]+)(?=[\\s/>])[^>]*>")
+        let re = try regex("<(?![?!])(?:([\\w.-]+):)?([\\w.-]+)(?=[\\s/>])[^>]*>")
         guard let m = re.firstMatch(in: text as String, range: whole) else {
             throw MetadataError.malformed(detail: "Malformed XML")
         }
@@ -518,10 +519,10 @@ private final class XMLText {
     private func declaredPrefix(for ns: String, in tag: String) -> String? {
         let esc = NSRegularExpression.escapedPattern(for: ns)
         let range = NSRange(location: 0, length: (tag as NSString).length)
-        if let m = try! NSRegularExpression(pattern: "xmlns:([\\w.-]+)\\s*=\\s*[\"']\(esc)[\"']").firstMatch(in: tag, range: range) {
+        if let m = try? NSRegularExpression(pattern: "xmlns:([\\w.-]+)\\s*=\\s*[\"']\(esc)[\"']").firstMatch(in: tag, range: range) {
             return (tag as NSString).substring(with: m.range(at: 1))
         }
-        if try! NSRegularExpression(pattern: "\\sxmlns\\s*=\\s*[\"']\(esc)[\"']").firstMatch(in: tag, range: range) != nil {
+        if (try? NSRegularExpression(pattern: "\\sxmlns\\s*=\\s*[\"']\(esc)[\"']").firstMatch(in: tag, range: range)) != nil {
             return ""
         }
         return nil
@@ -570,7 +571,7 @@ private final class XMLText {
         }
         let qname = prefix.isEmpty ? local : "\(prefix):\(local)"
         let q = NSRegularExpression.escapedPattern(for: qname)
-        let re = regex("<\(q)(?=[\\s/>])((?:\\s[^>]*?)?)(/>|>(.*?)</\(q)\\s*>)")
+        let re = try regex("<\(q)(?=[\\s/>])((?:\\s[^>]*?)?)(/>|>(.*?)</\(q)\\s*>)")
 
         if let m = re.firstMatch(in: text as String, range: whole) {
             if let value {
@@ -591,8 +592,8 @@ private final class XMLText {
         let root = try rootTag()
         let prefix = self.prefix(for: nsCustom, in: text.substring(with: root.range)) ?? ""
         let q = NSRegularExpression.escapedPattern(for: prefix.isEmpty ? "property" : "\(prefix):property")
-        let re = regex("<\(q)(?=[\\s>])((?:\\s[^>]*?)?)>(.*?)</\(q)\\s*>")
-        let nameRe = regex("\\sname\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
+        let re = try regex("<\(q)(?=[\\s>])((?:\\s[^>]*?)?)>(.*?)</\(q)\\s*>")
+        let nameRe = try regex("\\sname\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
         var out: [(NSRange, String, String, String)] = []
         for m in re.matches(in: text as String, range: whole) {
             let attrs = text.substring(with: m.range(at: 1))
@@ -609,7 +610,7 @@ private final class XMLText {
 
     func setCustom(name: String, value: String) throws {
         let (prefix, props) = try propertyElements()
-        let vtRe = regex("^(\\s*<(?:[\\w.-]+:)?(\\w+)[^>]*>)(.*?)(</(?:[\\w.-]+:)?\\2\\s*>\\s*)$")
+        let vtRe = try regex("^(\\s*<(?:[\\w.-]+:)?(\\w+)[^>]*>)(.*?)(</(?:[\\w.-]+:)?\\2\\s*>\\s*)$")
 
         if let p = props.first(where: { $0.name == name }) {
             let nsBody = p.body as NSString
@@ -663,20 +664,22 @@ private final class XMLText {
     }
 
     /// The next free "rIdN", as Office itself numbers relationships.
-    func nextRelationshipID() -> String {
-        let re = regex("\\bId\\s*=\\s*[\"']rId(\\d+)[\"']")
+    func nextRelationshipID() throws -> String {
+        let re = try regex("\\bId\\s*=\\s*[\"']rId(\\d+)[\"']")
         let used = re.matches(in: text as String, range: whole).compactMap { Int(text.substring(with: $0.range(at: 1))) }
-        return "rId\((used.max() ?? 0) + 1)"
+        let last = used.max() ?? 0
+        guard last < Int.max else { throw MetadataError.tooLarge(detail: "Word relationship identifier") }
+        return "rId\(last + 1)"
     }
 
     func removeOverride(partName: String) throws {
         let p = NSRegularExpression.escapedPattern(for: partName)
-        let re = regex("<(?:[\\w.-]+:)?Override\\b[^>]*\\bPartName\\s*=\\s*[\"']\(p)[\"'][^>]*/>")
+        let re = try regex("<(?:[\\w.-]+:)?Override\\b[^>]*\\bPartName\\s*=\\s*[\"']\(p)[\"'][^>]*/>")
         for m in re.matches(in: text as String, range: whole).reversed() { text.deleteCharacters(in: m.range) }
     }
 
     func removeRelationships(typeSuffix: String) throws {
-        let re = regex("<(?:[\\w.-]+:)?Relationship\\b[^>]*\\bType\\s*=\\s*[\"'][^\"']*\(NSRegularExpression.escapedPattern(for: typeSuffix))[\"'][^>]*/>")
+        let re = try regex("<(?:[\\w.-]+:)?Relationship\\b[^>]*\\bType\\s*=\\s*[\"'][^\"']*\(NSRegularExpression.escapedPattern(for: typeSuffix))[\"'][^>]*/>")
         for m in re.matches(in: text as String, range: whole).reversed() { text.deleteCharacters(in: m.range) }
     }
 }

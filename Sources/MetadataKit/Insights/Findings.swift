@@ -38,6 +38,7 @@ public enum Findings {
         }),
         (.people, { id in
             if id.group == "PDF" && id.name == "Creator" { return false }
+            if PhotoPeople.findingTagNames.contains(id.name) { return true }
             return ["Author", "Artist", "By-line", "LastModifiedBy", "OwnerName", "CameraOwnerName", "Manager", "Company",
                     "Writer-Editor", "CaptionWriter", "AuthorsPosition", "Copyright", "CopyrightNotice", "Rights",
                     "Creator", "Contributor", "AlbumArtist", "Composer", "Initial-creator", "Printed-by",
@@ -53,7 +54,7 @@ public enum Findings {
                     "HistorySoftwareAgent", "Generator", "MetaGenerator", "Identification"].contains(id.name)
         }),
         (.origin, { id in
-            ["WhereFroms", "com.apple.metadata:kMDItemWhereFroms", "com.apple.quarantine", "HyperlinkBase", "WebStatement",
+            ["WhereFroms", "com.apple.metadata:kMDItemWhereFroms", "HyperlinkBase", "WebStatement",
              "com.apple.metadata:kMDItemDownloadedDate"].contains(id.name)
         }),
         (.history, { id in
@@ -123,19 +124,19 @@ public struct GeoPoint: Hashable, Sendable {
 public enum GeoCoordinate {
     public static func parse(_ text: String) -> GeoPoint? {
         let parts = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        guard parts.count >= 2, let lat = component(parts[0]), let lon = component(parts[1]),
+        guard let first = parts.first, let second = parts.dropFirst().first, let lat = component(first), let lon = component(second),
               abs(lat) <= 90, abs(lon) <= 180 else { return nil }
         return GeoPoint(latitude: lat, longitude: lon)
     }
 
-    private static let componentRegex = try! NSRegularExpression(
+    private static let componentRegex = try? NSRegularExpression(
         pattern: "^\\s*(-?[\\d.]+)(?:\\s*deg\\s*([\\d.]+)'(?:\\s*([\\d.]+)\")?)?\\s*([NSEW])?\\s*$")
 
     public static func component(_ text: String) -> Double? {
         let ns = text as NSString
-        guard let m = componentRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let m = componentRegex?.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
         func part(_ k: Int) -> String? { m.range(at: k).location == NSNotFound ? nil : ns.substring(with: m.range(at: k)) }
-        guard let d = Double(part(1)!) else { return nil }
+        guard let degrees = part(1), let d = Double(degrees), d.isFinite else { return nil }
         var v = abs(d) + (Double(part(2) ?? "0") ?? 0) / 60 + (Double(part(3) ?? "0") ?? 0) / 3600
         if d < 0 || part(4) == "S" || part(4) == "W" { v = -v }
         return v

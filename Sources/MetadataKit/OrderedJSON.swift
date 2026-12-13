@@ -24,7 +24,7 @@ struct OrderedJSON {
 
     private mutating func expect(_ c: Character) throws {
         skip()
-        guard i < b.count, b[i] == c.asciiValue! else { throw MetadataError.unreadable(detail: "Unexpected ExifTool output") }
+        guard i < b.count, b[i] == c.asciiValue else { throw MetadataError.unreadable(detail: "Unexpected ExifTool output") }
         i += 1
     }
 

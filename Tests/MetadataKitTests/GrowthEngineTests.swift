@@ -139,21 +139,17 @@ struct GrowthEngineTests {
     // MARK: - Sanitization Certificate (JSON & PDF)
 
     @Test func sanitizationCertificateProducesValidJSONAndPDF() throws {
-        let cert = SanitizationCertificate(
-            fileName: "Contract_Final.pdf",
-            beforeSHA256: String(repeating: "a", count: 64),
-            afterSHA256: String(repeating: "b", count: 64),
-            beforeByteCount: 120_000,
-            afterByteCount: 98_500,
-            beforeFindings: [.init(category: "people", count: 2, sampleValues: ["Alex Mercer"])],
-            afterFindings: [],
-            beforeRevisionCount: 3,
-            afterRevisionCount: 1,
-            beforeFakeRedactionCount: 1,
-            afterFakeRedactionCount: 0,
-            removedFieldCount: 7,
-            historyScrubbed: true
-        )
+        let before = SanitizationCertificate.Audit(
+            sha256: String(repeating: "a", count: 64), byteCount: 120_000,
+            findings: [.init(category: "people", count: 2)], revisionCount: 3, recordedChangeCount: 2,
+            fakeRedactionCount: 1, fields: [FieldID(group: "PDF", name: "Author")])
+        let after = SanitizationCertificate.Audit(
+            sha256: String(repeating: "b", count: 64), byteCount: 98_500, findings: [], revisionCount: 1,
+            recordedChangeCount: 0, fakeRedactionCount: 0, fields: [])
+        let cert = SanitizationCertificate(fileName: "Contract_Final.pdf", before: before, after: after)
+        #expect(cert.removedFieldCount == 1)
+        #expect(cert.historyScrubbed)
+        #expect(!SanitizationCertificate(fileName: "copy.pdf", before: before, after: before).verifiedClean)
         #expect(cert.verifiedClean)
         let json = try cert.encodeJSON()
         let decoded = try JSONDecoder().decode(SanitizationCertificate.self, from: json)

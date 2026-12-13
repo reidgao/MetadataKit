@@ -23,7 +23,7 @@ public struct FakeRedactionFinding: Identifiable, Hashable, Codable, Sendable {
     public let source: Source
 
     public init(page: Int, coveredText: String, rect: CGRect, source: Source) {
-        self.id = "\(page)-\(Int(rect.origin.x))-\(Int(rect.origin.y))-\(Int(rect.width))x\(Int(rect.height))-\(source.rawValue)"
+        self.id = "\(page)-\(rect.origin.x)-\(rect.origin.y)-\(rect.width)x\(rect.height)-\(source.rawValue)"
         self.page = page
         self.coveredText = coveredText
         self.rectX = Double(rect.origin.x)
@@ -48,36 +48,41 @@ public enum FakeRedactionDetector {
         return detect(in: data)
     }
 
-    /// Inspects PDF bytes in memory for fake redactions.
     public static func detect(in data: Data) -> [FakeRedactionFinding] {
-        guard let doc = PDFDocument(data: data), !doc.isLocked, doc.pageCount > 0 else { return [] }
-        let bytes = [UInt8](data)
-        let pageStreams = extractPageContentStreams(bytes: bytes)
+        (try? inspect(in: data)) ?? []
+    }
 
+    /// An incomplete scan is an error. Audits must never equate a failed inspection with no matches.
+    public static func inspect(in url: URL) throws -> [FakeRedactionFinding] {
+        try inspect(in: Data(contentsOf: url, options: .mappedIfSafe))
+    }
+
+    private static func inspect(in data: Data) throws -> [FakeRedactionFinding] {
+        let file = try PDFFile(bytes: [UInt8](data))
+        guard !file.isEncrypted else { throw MetadataError.encryptedPDF }
+        if let info = file.trailer["Info"], try file.resolve(info)?.dict == nil {
+            throw MetadataError.malformed(detail: "Invalid PDF information dictionary")
+        }
+        guard let doc = PDFDocument(data: data), !doc.isLocked, doc.pageCount > 0 else {
+            throw MetadataError.malformed(detail: "Unreadable PDF")
+        }
         var findings: [FakeRedactionFinding] = []
         var seen = Set<String>()
 
         for pageIndex in 0..<doc.pageCount {
-            guard let page = doc.page(at: pageIndex) else { continue }
+            try Task.checkCancellation()
+            guard let page = doc.page(at: pageIndex), let ref = page.pageRef else {
+                throw MetadataError.malformed(detail: "Missing PDF page")
+            }
             let pageBounds = page.bounds(for: .mediaBox)
             let pageArea = max(1, pageBounds.width * pageBounds.height)
 
             // 1. Check opaque dark filled vector rectangles in the page's content stream(s).
-            if pageIndex < pageStreams.count {
-                let darkRects = parseDarkFilledRectangles(in: pageStreams[pageIndex])
-                for rect in darkRects {
-                    guard isPlausibleRedactionBox(rect, pageArea: pageArea) else { continue }
-                    if let text = coveredSelectableText(on: page, under: rect) {
-                        let finding = FakeRedactionFinding(
-                            page: pageIndex + 1,
-                            coveredText: text,
-                            rect: rect,
-                            source: .vectorRectangle
-                        )
-                        if seen.insert("\(pageIndex + 1)|\(text)").inserted {
-                            findings.append(finding)
-                        }
-                    }
+            for rect in try RectangleScanner.scan(ref) {
+                guard isPlausibleRedactionBox(rect, pageArea: pageArea) else { continue }
+                if let text = coveredSelectableText(on: page, under: rect) {
+                    let finding = FakeRedactionFinding(page: pageIndex + 1, coveredText: text, rect: rect, source: .vectorRectangle)
+                    if seen.insert(finding.id).inserted { findings.append(finding) }
                 }
             }
 
@@ -95,7 +100,7 @@ public enum FakeRedactionDetector {
                         rect: rect,
                         source: .annotation
                     )
-                    if seen.insert("\(pageIndex + 1)|\(text)").inserted {
+                    if seen.insert(finding.id).inserted {
                         findings.append(finding)
                     }
                 }
@@ -105,73 +110,97 @@ public enum FakeRedactionDetector {
         return findings
     }
 
-    /// Permanently flattens only the pages containing fake redactions into high-DPI raster PDF pages
-    /// while preserving unaffected pages intact, guaranteeing hidden text underneath cannot be extracted.
-    /// Returns the cleaned PDF bytes, or `nil` if no fake redactions were found.
+    /// Rebuild affected pages from pixels only. Unaffected pages are imported as pages,
+    /// not painted into a new context. Refuse unsupported document features before committing.
     public static func scrubFakeRedactions(in data: Data, dpi: CGFloat = 216) throws -> Data? {
-        let findings = detect(in: data)
-        guard !findings.isEmpty,
-              let srcDoc = PDFDocument(data: data),
-              !srcDoc.isLocked else { return nil }
-
-        let affectedPages = Set(findings.map { $0.page - 1 })
-        let outData = NSMutableData()
-        guard let consumer = CGDataConsumer(data: outData as CFMutableData) else { return nil }
-        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
-        guard let pdfCtx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else { return nil }
-
-        let scale = dpi / 72.0
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-
-        for pageIndex in 0..<srcDoc.pageCount {
-            guard let page = srcDoc.page(at: pageIndex) else { continue }
-            var box = page.bounds(for: .mediaBox)
-            if box.width <= 0 || box.height <= 0 { box = CGRect(x: 0, y: 0, width: 612, height: 792) }
-
-            let pageInfo: [CFString: Any] = [kCGPDFContextMediaBox: Data(bytes: &box, count: MemoryLayout<CGRect>.size)]
-            pdfCtx.beginPDFPage(pageInfo as CFDictionary)
-
-            if affectedPages.contains(pageIndex) {
-                let pxW = max(1, Int((box.width * scale).rounded()))
-                let pxH = max(1, Int((box.height * scale).rounded()))
-                if let bmp = CGContext(
-                    data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: 0,
-                    space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ) {
-                    bmp.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-                    bmp.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
-                    bmp.scaleBy(x: scale, y: scale)
-                    bmp.translateBy(x: -box.origin.x, y: -box.origin.y)
-                    page.draw(with: .mediaBox, to: bmp)
-                    if let cgImage = bmp.makeImage() {
-                        pdfCtx.draw(cgImage, in: CGRect(origin: .zero, size: box.size))
-                    }
-                }
+        let file = try PDFFile(bytes: [UInt8](data))
+        guard !file.isEncrypted else { throw MetadataError.encryptedPDF }
+        guard !file.isSigned else { throw MetadataError.signedPDF }
+        guard dpi.isFinite, (72...600).contains(dpi) else { throw MetadataError.invalidValue(field: "DPI") }
+        let findings = try inspect(in: data)
+        guard !findings.isEmpty else { return nil }
+        guard let source = PDFDocument(data: data), !source.isLocked,
+              let root = try file.resolve(file.trailer["Root"])?.dict,
+              !["AcroForm", "Outlines", "Names", "StructTreeRoot", "OCProperties"].contains(where: { root[$0] != nil })
+        else { throw MetadataError.historyWouldChangeContent }
+        let output = PDFDocument()
+        output.documentAttributes = source.documentAttributes
+        let hits = Dictionary(grouping: findings, by: { $0.page - 1 })
+        let boxes: [PDFDisplayBox] = [.mediaBox, .cropBox, .bleedBox, .trimBox, .artBox]
+        for index in 0..<source.pageCount {
+            try Task.checkCancellation()
+            guard let page = source.page(at: index) else { throw MetadataError.historyWouldChangeContent }
+            if let covers = hits[index] {
+                guard page.rotation == 0, page.annotations.allSatisfy({ annotation in
+                    covers.contains { $0.source == .annotation && $0.rect == annotation.bounds }
+                }) else { throw MetadataError.historyWouldChangeContent }
+                let replacement = try rasterPage(page, covers: covers, dpi: dpi)
+                for box in boxes { replacement.setBounds(page.bounds(for: box), for: box) }
+                output.insert(replacement, at: index)
             } else {
-                pdfCtx.saveGState()
-                pdfCtx.translateBy(x: -box.origin.x, y: -box.origin.y)
-                page.draw(with: .mediaBox, to: pdfCtx)
-                pdfCtx.restoreGState()
+                guard let copy = page.copy() as? PDFPage else { throw MetadataError.historyWouldChangeContent }
+                output.insert(copy, at: index)
             }
-
-            pdfCtx.endPDFPage()
         }
+        guard let result = output.dataRepresentation(), let check = PDFDocument(data: result),
+              check.pageCount == source.pageCount else { throw MetadataError.historyWouldChangeContent }
+        for index in 0..<check.pageCount {
+            guard let old = source.page(at: index), let new = check.page(at: index),
+                  old.rotation == new.rotation,
+                  boxes.allSatisfy({ old.bounds(for: $0) == new.bounds(for: $0) }) else {
+                throw MetadataError.historyWouldChangeContent
+            }
+            if hits[index] != nil {
+                guard (new.string ?? "").isEmpty, new.annotations.isEmpty else { throw MetadataError.historyWouldChangeContent }
+            } else {
+                guard old.string == new.string, old.annotations.count == new.annotations.count,
+                      zip(old.annotations, new.annotations).allSatisfy({ a, b in
+                          a.type == b.type && a.bounds == b.bounds && a.contents == b.contents
+                              && a.url == b.url && a.widgetStringValue == b.widgetStringValue
+                      }) else { throw MetadataError.historyWouldChangeContent }
+            }
+        }
+        guard try inspect(in: result).isEmpty else { throw MetadataError.historyWouldChangeContent }
+        return result
+    }
 
-        pdfCtx.closePDF()
-        return outData as Data
+    private static func rasterPage(_ page: PDFPage, covers: [FakeRedactionFinding], dpi: CGFloat) throws -> PDFPage {
+        var box = page.bounds(for: .mediaBox)
+        let scale = dpi / 72
+        let w = ceil(box.width * scale), h = ceil(box.height * scale)
+        guard w >= 1, h >= 1, w * h <= 32_000_000, box.origin.x.isFinite, box.origin.y.isFinite,
+              let bitmap = CGContext(data: nil, width: Int(w), height: Int(h), bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw MetadataError.tooLarge(detail: "PDF page render") }
+        bitmap.setFillColor(gray: 1, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        bitmap.scaleBy(x: w / box.width, y: h / box.height)
+        bitmap.translateBy(x: -box.origin.x, y: -box.origin.y)
+        page.draw(with: .mediaBox, to: bitmap)
+        bitmap.setFillColor(gray: 0, alpha: 1)
+        for cover in covers { bitmap.fill(cover.rect) }
+        let data = NSMutableData()
+        guard let image = bitmap.makeImage(), let consumer = CGDataConsumer(data: data as CFMutableData),
+              let pdf = CGContext(consumer: consumer, mediaBox: &box, nil) else { throw MetadataError.historyWouldChangeContent }
+        pdf.beginPDFPage(nil)
+        pdf.draw(image, in: box)
+        pdf.endPDFPage()
+        pdf.closePDF()
+        guard let page = PDFDocument(data: data as Data)?.page(at: 0) else { throw MetadataError.historyWouldChangeContent }
+        return page
     }
 
     /// Permanently scrubs fake redactions in place at `url`, preserving file system inode, attributes, and timestamps.
     /// Returns `true` if any page was flattened, `false` if no fake redactions were found.
     @discardableResult
     public static func scrubFakeRedactionsInPlace(at url: URL, dpi: CGFloat = 216) throws -> Bool {
+        let times = try FileAttributes.times(url, requireRegular: true)
         let data = try Data(contentsOf: url)
         guard let flattened = try scrubFakeRedactions(in: data, dpi: dpi) else { return false }
-        let times = try FileAttributes.times(url)
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("redacted-\(UUID().uuidString).pdf")
         defer { try? FileManager.default.removeItem(at: tmp) }
         try flattened.write(to: tmp)
-        try FileAttributes.overwrite(url, with: tmp, times: times)
+        try FileAttributes.commit(url, with: tmp, original: times, edits: FileAttributes.SystemEdits())
         return true
     }
 
@@ -204,192 +233,106 @@ public enum FakeRedactionDetector {
         return cleaned.count > 120 ? String(cleaned.prefix(120)) + "…" : cleaned
     }
 
-    /// Walks the PDF catalog -> Pages tree using `PDFFile` to decompress each page's content stream(s).
-    private static func extractPageContentStreams(bytes: [UInt8]) -> [String] {
-        guard let file = try? PDFFile(bytes: bytes),
-              let rootDict = (try? file.resolve(file.trailer["Root"]))?.dict,
-              let pagesRef = rootDict["Pages"]?.ref else { return [] }
+}
 
-        var results: [String] = []
-        var visited = Set<Int>()
+/// Core Graphics consumes actual PDF objects and skips strings, comments and inline image bytes.
+private final class RectangleScanner {
+    private struct State {
+        var dark = true
+        var transform = CGAffineTransform.identity
+    }
+    private var current = State()
+    private var stack: [State] = []
+    private var pending: [CGRect] = []
+    private var filled: [CGRect] = []
+    private var failed = false
+    private var remaining = 500_000
 
-        func decodedStream(_ num: Int) -> String {
-            guard let obj = try? file.object(num),
-                  let range = obj.stream,
-                  let dict = obj.value.dict,
-                  let decoded = try? file.decode(Array(file.bytes[range]), dict: dict) else { return "" }
-            return String(decoding: decoded, as: UTF8.self)
+    static func scan(_ page: CGPDFPage) throws -> [CGRect] {
+        guard let table = CGPDFOperatorTableCreate() else { throw MetadataError.unreadable(detail: "PDF scanner") }
+        defer { CGPDFOperatorTableRelease(table) }
+        CGPDFOperatorTableSetCallback(table, "q") { scanner, info in
+            guard let state = RectangleScanner.instance(scanner, info) else { return }
+            if state.stack.count >= 256 { state.stop(scanner); return }
+            state.stack.append(state.current)
         }
-
-        func walk(_ num: Int) {
-            guard visited.insert(num).inserted,
-                  let dict = (try? file.value(num))?.dict else { return }
-            if case .name("Pages")? = dict["Type"] {
-                if case .array(let kids)? = try? file.resolve(dict["Kids"]) {
-                    for kid in kids {
-                        if let r = kid.ref { walk(r.num) }
-                    }
-                }
-            } else if case .name("Page")? = dict["Type"] {
-                var combined = ""
-                if let cRef = dict["Contents"]?.ref {
-                    combined = decodedStream(cRef.num)
-                } else if case .array(let arr)? = try? file.resolve(dict["Contents"]) {
-                    for item in arr {
-                        if let r = item.ref {
-                            combined += "\n" + decodedStream(r.num)
-                        }
-                    }
-                }
-                results.append(combined)
+        CGPDFOperatorTableSetCallback(table, "Q") { scanner, info in
+            guard let state = RectangleScanner.instance(scanner, info) else { return }
+            guard let saved = state.stack.popLast() else { state.stop(scanner); return }
+            state.current = saved
+        }
+        CGPDFOperatorTableSetCallback(table, "cm") { scanner, info in
+            guard let state = RectangleScanner.instance(scanner, info) else { return }
+            let ty = state.number(scanner), tx = state.number(scanner), d = state.number(scanner)
+            let c = state.number(scanner), b = state.number(scanner), a = state.number(scanner)
+            let transform = CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
+            state.current.transform = transform.concatenating(state.current.transform)
+        }
+        CGPDFOperatorTableSetCallback(table, "g") { scanner, info in
+            guard let state = RectangleScanner.instance(scanner, info) else { return }
+            state.current.dark = state.number(scanner) <= 0.28
+        }
+        CGPDFOperatorTableSetCallback(table, "rg") { scanner, info in
+            guard let state = RectangleScanner.instance(scanner, info) else { return }
+            let b = state.number(scanner), g = state.number(scanner), r = state.number(scanner)
+            state.current.dark = 0.2126 * r + 0.7152 * g + 0.0722 * b <= 0.28
+        }
+        CGPDFOperatorTableSetCallback(table, "k") { scanner, info in
+            guard let state = RectangleScanner.instance(scanner, info) else { return }
+            let k = state.number(scanner), y = state.number(scanner), m = state.number(scanner), c = state.number(scanner)
+            state.current.dark = (1 - k) * (1 - 0.2126 * c - 0.7152 * m - 0.0722 * y) <= 0.28
+        }
+        CGPDFOperatorTableSetCallback(table, "re") { scanner, info in
+            guard let state = RectangleScanner.instance(scanner, info) else { return }
+            let h = state.number(scanner), w = state.number(scanner), y = state.number(scanner), x = state.number(scanner)
+            let rect = CGRect(x: x, y: y, width: w, height: h).applying(state.current.transform).standardized
+            guard state.pending.count + state.filled.count < 20_000,
+                  rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite else {
+                state.stop(scanner)
+                return
+            }
+            state.pending.append(rect)
+        }
+        for op in ["f", "F", "f*", "B", "B*", "b", "b*"] {
+            CGPDFOperatorTableSetCallback(table, op) { scanner, info in
+                guard let state = RectangleScanner.instance(scanner, info) else { return }
+                if state.current.dark { state.filled.append(contentsOf: state.pending) }
+                state.pending.removeAll(keepingCapacity: true)
             }
         }
-
-        walk(pagesRef.num)
-        return results
+        for op in ["n", "S", "s"] {
+            CGPDFOperatorTableSetCallback(table, op) { scanner, info in
+                RectangleScanner.instance(scanner, info)?.pending.removeAll(keepingCapacity: true)
+            }
+        }
+        let stream = CGPDFContentStreamCreateWithPage(page)
+        defer { CGPDFContentStreamRelease(stream) }
+        let state = RectangleScanner()
+        let scanner = CGPDFScannerCreate(stream, table, Unmanaged.passUnretained(state).toOpaque())
+        defer { CGPDFScannerRelease(scanner) }
+        guard CGPDFScannerScan(scanner), !state.failed else {
+            try Task.checkCancellation()
+            throw MetadataError.malformed(detail: "PDF content scan incomplete")
+        }
+        return state.filled
     }
 
-    /// Lightweight PDF content-stream interpreter tracking fill color (`g`, `rg`, `k`), CTM stack (`q`/`Q`/`cm`),
-    /// and filled rectangles (`x y w h re` followed by `f`, `F`, `f*`, `B`, `B*`).
-    static func parseDarkFilledRectangles(in stream: String) -> [CGRect] {
-        struct GState {
-            var isDarkFill = true // PDF default non-stroking color is black (0 g)
-            var ctm = CGAffineTransform.identity
-        }
-
-        let tokens = tokenizePDFStream(stream)
-        var state = GState()
-        var stack: [GState] = []
-        var operands: [String] = []
-        var pendingRects: [CGRect] = []
-        var darkFilled: [CGRect] = []
-
-        func num(_ idx: Int) -> CGFloat? {
-            guard idx >= 0, idx < operands.count else { return nil }
-            return Double(operands[idx]).map { CGFloat($0) }
-        }
-
-        for tok in tokens {
-            switch tok {
-            case "q":
-                stack.append(state)
-                operands.removeAll()
-            case "Q":
-                if let prev = stack.popLast() { state = prev }
-                operands.removeAll()
-            case "cm":
-                if operands.count >= 6,
-                   let a = num(operands.count - 6), let b = num(operands.count - 5),
-                   let c = num(operands.count - 4), let d = num(operands.count - 3),
-                   let tx = num(operands.count - 2), let ty = num(operands.count - 1) {
-                    let m = CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
-                    state.ctm = m.concatenating(state.ctm)
-                }
-                operands.removeAll()
-            case "g":
-                if let gray = num(operands.count - 1) {
-                    state.isDarkFill = gray <= 0.28
-                }
-                operands.removeAll()
-            case "rg":
-                if operands.count >= 3,
-                   let r = num(operands.count - 3), let g = num(operands.count - 2), let b = num(operands.count - 1) {
-                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                    state.isDarkFill = lum <= 0.28
-                }
-                operands.removeAll()
-            case "k":
-                if operands.count >= 4,
-                   let c = num(operands.count - 4), let m = num(operands.count - 3),
-                   let y = num(operands.count - 2), let k = num(operands.count - 1) {
-                    let r = (1 - c) * (1 - k)
-                    let g = (1 - m) * (1 - k)
-                    let b = (1 - y) * (1 - k)
-                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                    state.isDarkFill = lum <= 0.28
-                }
-                operands.removeAll()
-            case "re":
-                if operands.count >= 4,
-                   let x = num(operands.count - 4), let y = num(operands.count - 3),
-                   let w = num(operands.count - 2), let h = num(operands.count - 1) {
-                    let rect = CGRect(x: x, y: y, width: w, height: h).applying(state.ctm).standardized
-                    pendingRects.append(rect)
-                }
-                operands.removeAll()
-            case "f", "F", "f*", "B", "B*", "b", "b*":
-                if state.isDarkFill && !pendingRects.isEmpty {
-                    darkFilled.append(contentsOf: pendingRects)
-                }
-                pendingRects.removeAll()
-                operands.removeAll()
-            case "S", "s", "n", "W", "W*":
-                pendingRects.removeAll()
-                operands.removeAll()
-            default:
-                // Operators are alphabetic keywords not starting with a digit, sign, '.', '/', '(', '<', '['.
-                if let first = tok.first, first.isLetter || first == "*" || first == "'" || first == "\"" {
-                    operands.removeAll()
-                } else {
-                    operands.append(tok)
-                }
-            }
-        }
-
-        return darkFilled
+    private static func instance(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) -> RectangleScanner? {
+        guard let info else { return nil }
+        let state = Unmanaged<RectangleScanner>.fromOpaque(info).takeUnretainedValue()
+        state.remaining -= 1
+        guard state.remaining >= 0, !Task.isCancelled else { state.stop(scanner); return nil }
+        return state
     }
 
-    private static func tokenizePDFStream(_ s: String) -> [String] {
-        var tokens: [String] = []
-        let chars = Array(s.unicodeScalars)
-        let n = chars.count
-        var i = 0
+    private func number(_ scanner: CGPDFScannerRef) -> CGFloat {
+        var value: CGPDFReal = 0
+        guard CGPDFScannerPopNumber(scanner, &value), value.isFinite else { stop(scanner); return 0 }
+        return value
+    }
 
-        func isWS(_ u: UnicodeScalar) -> Bool {
-            u == " " || u == "\t" || u == "\r" || u == "\n" || u == "\u{0C}" || u == "\0"
-        }
-        func isDelim(_ u: UnicodeScalar) -> Bool {
-            u == "(" || u == ")" || u == "<" || u == ">" || u == "[" || u == "]" || u == "{" || u == "}" || u == "/" || u == "%"
-        }
-
-        while i < n {
-            let c = chars[i]
-            if isWS(c) { i += 1; continue }
-            if c == "%" {
-                while i < n && chars[i] != "\n" && chars[i] != "\r" { i += 1 }
-                continue
-            }
-            if c == "(" {
-                var depth = 1; i += 1
-                while i < n && depth > 0 {
-                    if chars[i] == "\\" { i += 2; continue }
-                    if chars[i] == "(" { depth += 1 }
-                    else if chars[i] == ")" { depth -= 1 }
-                    i += 1
-                }
-                tokens.append("(str)")
-                continue
-            }
-            if c == "<" {
-                if i + 1 < n && chars[i + 1] == "<" { i += 2; continue }
-                i += 1
-                while i < n && chars[i] != ">" { i += 1 }
-                if i < n { i += 1 }
-                tokens.append("<hex>")
-                continue
-            }
-            if c == ">" && i + 1 < n && chars[i + 1] == ">" { i += 2; continue }
-            if c == "[" || c == "]" || c == "{" || c == "}" { i += 1; continue }
-            if c == "/" {
-                let start = i; i += 1
-                while i < n && !isWS(chars[i]) && !isDelim(chars[i]) { i += 1 }
-                tokens.append(String(String.UnicodeScalarView(chars[start..<i])))
-                continue
-            }
-            let start = i
-            while i < n && !isWS(chars[i]) && !isDelim(chars[i]) { i += 1 }
-            tokens.append(String(String.UnicodeScalarView(chars[start..<i])))
-        }
-        return tokens
+    private func stop(_ scanner: CGPDFScannerRef) {
+        failed = true
+        CGPDFScannerStop(scanner)
     }
 }

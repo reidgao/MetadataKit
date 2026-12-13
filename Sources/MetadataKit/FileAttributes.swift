@@ -12,17 +12,26 @@ enum FileAttributes {
         var created: Date
         var modified: timespec
         var accessed: timespec
-        var changed: Date
+        var changed: timespec
+        var device: dev_t
+        var inode: ino_t
         var mode: mode_t
         var size: Int64
     }
 
-    static func times(_ url: URL) throws -> Times {
+    static func times(_ url: URL, requireRegular: Bool = false) throws -> Times {
         var st = stat()
-        guard stat(url.path, &st) == 0 else { throw posixError(url) }
+        if requireRegular {
+            guard lstat(url.path, &st) == 0 else { throw posixError(url) }
+            guard st.st_mode & S_IFMT == S_IFREG else {
+                throw MetadataError.notEditable(field: url.lastPathComponent)
+            }
+        } else {
+            guard stat(url.path, &st) == 0 else { throw posixError(url) }
+        }
         return Times(
             created: date(st.st_birthtimespec), modified: st.st_mtimespec, accessed: st.st_atimespec,
-            changed: date(st.st_ctimespec), mode: st.st_mode, size: Int64(st.st_size))
+            changed: st.st_ctimespec, device: st.st_dev, inode: st.st_ino, mode: st.st_mode, size: Int64(st.st_size))
     }
 
     // MARK: Reading
@@ -38,15 +47,28 @@ enum FileAttributes {
             dateField("FileCreateDate", t.created, editable: true),
             dateField("FileModifyDate", date(t.modified), editable: true),
             dateField("FileAccessDate", date(t.accessed), editable: true),
-            dateField("FileInodeChangeDate", t.changed, editable: false),
+            dateField("FileInodeChangeDate", date(t.changed), editable: false),
             Field(id: FieldID(group: systemGroup, name: "FilePermissions"), value: permissions(t.mode), isEditable: false, isDeletable: false),
         ])
-        let attributes = xattrNames(url.path).map { name in
-            let (text, kind) = describe(name: name, value: xattrValue(url.path, name) ?? [])
-            return Field(id: FieldID(group: xattrGroup, name: name), value: text, isEditable: false, isDeletable: true, kind: kind, label: label(name))
+        let attributes = try xattrNames(url.path).map { name in
+            if name == "com.apple.ResourceFork" {
+                let size = getxattr(url.path, name, nil, 0, 0, 0)
+                guard size >= 0 else { throw MetadataError.unreadable(detail: "Resource fork") }
+                return Field(id: FieldID(group: xattrGroup, name: name), value: "(Binary data \(size) bytes)",
+                             isEditable: false, isDeletable: false, kind: .binary, label: label(name))
+            }
+            let (text, kind) = try describe(name: name, value: xattrValue(url.path, name))
+            return Field(id: FieldID(group: xattrGroup, name: name), value: text, isEditable: false,
+                         isDeletable: removable.contains(name), kind: kind, label: label(name))
         }
-        return [system] + (attributes.isEmpty ? [] : [FieldSection(title: xattrGroup, fields: attributes, isGroupDeletable: true)])
+        return [system] + (attributes.isEmpty ? [] : [FieldSection(title: xattrGroup, fields: attributes)])
     }
+
+    // Keep resource forks, trust labels, Finder flags and unrecognised attributes out of every wipe.
+    private static let removable: Set<String> = [
+        "com.apple.metadata:kMDItemWhereFroms", "com.apple.metadata:kMDItemDownloadedDate",
+        "com.apple.metadata:kMDItemFinderComment", "com.apple.metadata:_kMDItemUserTags", "com.apple.lastuseddate#PS"
+    ]
 
     private static func label(_ name: String) -> String {
         let known = [
@@ -108,7 +130,8 @@ enum FileAttributes {
         for root in roots {
             let dir = root.appendingPathComponent(token)
             do {
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                guard mkdir(dir.path, 0o700) == 0 else { throw posixError(dir) }
                 return dir
             } catch {
                 lastError = error
@@ -117,111 +140,176 @@ enum FileAttributes {
         throw lastError ?? MetadataError.unreadable(detail: "Unable to create safety backup directory.")
     }
 
-    /// Replaces the contents of `url` with those of `source` in place, then restores the timestamps.
-    static func overwrite(_ url: URL, with source: URL, times: Times) throws {
-        let fm = FileManager.default
-        let backupDir = try createBackupDirectory()
-        let backup = backupDir.appendingPathComponent(url.lastPathComponent)
-        try fm.copyItem(at: url, to: backup)
+    struct SystemEdits {
+        var created: Date?
+        var modified: timespec?
+        var accessed: timespec?
+        var removals = Set<String>()
 
+        init(_ changes: Changes = Changes()) throws {
+            for (id, value) in changes.edits {
+                guard id.group == systemGroup else { throw MetadataError.notEditable(field: id.name) }
+                guard let date = DateText.parse(value) else { throw MetadataError.invalidDate(field: id.name) }
+                switch id.name {
+                case "FileCreateDate": created = date
+                case "FileModifyDate": modified = timespec(date)
+                case "FileAccessDate": accessed = timespec(date)
+                default: throw MetadataError.notEditable(field: id.name)
+                }
+            }
+            for id in changes.deletions {
+                guard id.group == xattrGroup else { throw MetadataError.notEditable(field: id.name) }
+                if id.name == "all" { removals.formUnion(removable) }
+                else if removable.contains(id.name) { removals.insert(id.name) }
+                else { throw MetadataError.notEditable(field: label(id.name)) }
+            }
+        }
+    }
+
+    private static func sameTime(_ a: timespec, _ b: timespec) -> Bool {
+        a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec
+    }
+
+    static func verify(_ url: URL, original: Times, fd: Int32? = nil) throws {
+        var st = stat()
+        guard (fd.map { fstat($0, &st) } ?? lstat(url.path, &st)) == 0 else { throw posixError(url) }
+        guard st.st_dev == original.device, st.st_ino == original.inode, st.st_size == original.size,
+              sameTime(st.st_ctimespec, original.changed), sameTime(st.st_mtimespec, original.modified) else {
+            throw MetadataError.writeFailed(file: url.lastPathComponent, code: ESTALE)
+        }
+    }
+
+    /// Keep the same open descriptor across validation, write, attribute updates and rollback.
+    /// No direct write is allowed when coordination failed or the original was changed during staging.
+    static func commit(_ url: URL, with source: URL?, original: Times, edits: SystemEdits) throws {
+        try Task.checkCancellation()
         var coordinatorError: NSError?
-        var writeError: Error?
-        var keepBackup = false
-        var coordinated = false
-        func performWrite(into target: URL) {
-            do {
-                try copyContents(of: source, into: target, times: times)
-            } catch {
-                writeError = error
-                if (try? copyContents(of: backup, into: target, times: times)) == nil {
-                    keepBackup = true
-                    writeError = MetadataError.originalKept(path: backup.path, reason: error.localizedDescription)
+        var result: Result<Void, Error>?
+        NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinatorError) { target in
+            result = Result {
+                let fd = open(target.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard fd >= 0 else { throw posixError(target) }
+                defer { close(fd) }
+                try verify(target, original: original, fd: fd)
+                let fm = FileManager.default
+                let backupDir = try createBackupDirectory()
+                var keep = false
+                defer { if !keep { try? fm.removeItem(at: backupDir) } }
+                let backup = backupDir.appendingPathComponent(target.lastPathComponent)
+                try fm.copyItem(at: target, to: backup)
+                let copy = try times(backup, requireRegular: true)
+                guard copy.size == original.size else { throw MetadataError.unreadable(detail: "Incomplete backup") }
+                var saved: [String: [UInt8]] = [:]
+                if !edits.removals.isEmpty {
+                    for name in try xattrNames(target.path) where edits.removals.contains(name) {
+                        saved[name] = try xattrValue(target.path, name)
+                    }
+                }
+                try verify(target, original: original)
+                try verify(target, original: original, fd: fd)
+                try Task.checkCancellation()
+                var removed = Set<String>()
+                do {
+                    if let source { try copyContents(of: source, into: fd, url: target) }
+                    for name in saved.keys {
+                        guard fremovexattr(fd, name, 0) == 0 else {
+                            throw MetadataError.removeFailed(attribute: label(name), code: errno)
+                        }
+                        removed.insert(name)
+                        guard fgetxattr(fd, name, nil, 0, 0, 0) == -1, errno == ENOATTR else {
+                            throw MetadataError.removeFailed(attribute: label(name), code: EIO)
+                        }
+                    }
+                    try restoreTimes(fd, url: target, original: original, edits: edits)
+                    var st = stat()
+                    guard lstat(target.path, &st) == 0, st.st_dev == original.device, st.st_ino == original.inode else {
+                        throw MetadataError.writeFailed(file: target.lastPathComponent, code: ESTALE)
+                    }
+                } catch let writeError {
+                    do {
+                        if source != nil { try copyContents(of: backup, into: fd, url: target) }
+                        for name in removed {
+                            guard let bytes = saved[name], bytes.withUnsafeBytes({
+                                fsetxattr(fd, name, $0.baseAddress, $0.count, 0, 0)
+                            }) == 0 else { throw posixError(target) }
+                        }
+                        try restoreTimes(fd, url: target, original: original, edits: SystemEdits())
+                    } catch {
+                        keep = true
+                        throw MetadataError.originalKept(path: backup.path, reason: writeError.localizedDescription)
+                    }
+                    throw writeError
                 }
             }
         }
-        NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinatorError) { target in
-            coordinated = true
-            performWrite(into: target)
-        }
-        // In restricted CLI sandboxes where filecoordinationd is unreachable, NSFileCoordinator fails
-        // before invoking the accessor; fall back to direct backup-guarded overwrite.
-        if !coordinated, coordinatorError != nil {
-            coordinatorError = nil
-            performWrite(into: url)
-        }
-        if !keepBackup { try? fm.removeItem(at: backupDir) }
-        if let error = writeError ?? coordinatorError { throw error }
+        if let result { return try result.get() }
+        if let coordinatorError { throw coordinatorError }
+        throw MetadataError.writeFailed(file: url.lastPathComponent, code: EIO)
     }
 
-    private static func copyContents(of source: URL, into url: URL, times: Times) throws {
-        let fd = open(url.path, O_WRONLY)
-        guard fd >= 0 else { throw posixError(url) }
-        defer { close(fd) }
+    private static func restoreTimes(_ fd: Int32, url: URL, original: Times, edits: SystemEdits) throws {
+        let modified = edits.modified ?? original.modified
+        let accessed = edits.accessed ?? original.accessed
+        let created = edits.created ?? original.created
+        var ts = [accessed, modified]
+        var st = stat()
+        guard futimens(fd, &ts) == 0, fstat(fd, &st) == 0 else { throw posixError(url) }
+        // APFS can move the creation date when the modification date is set earlier.
+        if date(st.st_birthtimespec) != created {
+            var attrs = attrlist()
+            attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+            attrs.commonattr = attrgroup_t(ATTR_CMN_CRTIME)
+            var birth = timespec(created)
+            guard fsetattrlist(fd, &attrs, &birth, MemoryLayout<timespec>.size, 0) == 0 else { throw posixError(url) }
+        }
+        guard fstat(fd, &st) == 0, abs(date(st.st_birthtimespec).timeIntervalSince(created)) < 0.001,
+              sameTime(st.st_mtimespec, modified), sameTime(st.st_atimespec, accessed) else {
+            throw MetadataError.writeFailed(file: url.lastPathComponent, code: EIO)
+        }
+    }
+
+    private static func copyContents(of source: URL, into fd: Int32, url: URL) throws {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
+        let expected = try times(source, requireRegular: true).size
         var total: off_t = 0
         while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
             try chunk.withUnsafeBytes { p in
+                guard let base = p.baseAddress else { throw MetadataError.unreadable(detail: "Empty file buffer") }
                 var done = 0
                 while done < p.count {
-                    let n = pwrite(fd, p.baseAddress! + done, p.count - done, total + off_t(done))
+                    let n = pwrite(fd, base + done, p.count - done, total + off_t(done))
                     guard n > 0 else { throw posixError(url) }
                     done += n
                 }
             }
             total += off_t(chunk.count)
         }
+        guard expected == total else { throw MetadataError.unreadable(detail: "Incomplete file copy") }
         guard ftruncate(fd, total) == 0, fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(url) }
-        var ts = [times.accessed, times.modified]
-        guard futimens(fd, &ts) == 0 else { throw posixError(url) }
-    }
-
-    /// Applies edits to the System dates and removals of extended attributes.
-    static func apply(_ changes: Changes, to url: URL, original: Times) throws {
-        let fm = FileManager.default
-        for id in changes.deletions where id.group == xattrGroup {
-            let names = id.name == "all" ? xattrNames(url.path) : [id.name]
-            for name in names where removexattr(url.path, name, 0) != 0 && errno != ENOATTR {
-                throw MetadataError.removeFailed(attribute: label(name), code: errno)
-            }
-        }
-
-        var accessed = original.accessed, modified = original.modified
-        var created: Date?
-        var setTimes = false
-        for (id, value) in changes.edits where id.group == systemGroup {
-            guard let d = DateText.parse(value) else { throw MetadataError.invalidDate(field: id.name) }
-            switch id.name {
-            case "FileCreateDate": created = d
-            case "FileModifyDate": modified = timespec(d); setTimes = true
-            case "FileAccessDate": accessed = timespec(d); setTimes = true
-            default: throw MetadataError.notEditable(field: id.name)
-            }
-        }
-        // APFS pulls the creation date back when the modification date is set earlier than it,
-        // so the creation date goes last.
-        if setTimes {
-            var ts = [accessed, modified]
-            guard utimensat(AT_FDCWD, url.path, &ts, 0) == 0 else { throw posixError(url) }
-        }
-        if let created { try fm.setAttributes([.creationDate: created], ofItemAtPath: url.path) }
     }
 
     // MARK: Helpers
 
-    static func xattrNames(_ path: String) -> [String] {
+    static func xattrNames(_ path: String) throws -> [String] {
         let size = listxattr(path, nil, 0, 0)
-        guard size > 0 else { return [] }
+        guard size >= 0 else { throw MetadataError.unreadable(detail: "Cannot list attributes") }
+        if size == 0 { return [] }
         var buffer = [CChar](repeating: 0, count: size)
-        guard listxattr(path, &buffer, size, 0) == size else { return [] }
+        guard listxattr(path, &buffer, size, 0) == size else {
+            throw MetadataError.unreadable(detail: "Attribute list changed")
+        }
         return buffer.split(separator: 0).map { String(decoding: $0.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
     }
 
-    private static func xattrValue(_ path: String, _ name: String) -> [UInt8]? {
+    private static func xattrValue(_ path: String, _ name: String) throws -> [UInt8] {
         let size = getxattr(path, name, nil, 0, 0, 0)
-        guard size >= 0 else { return nil }
+        guard size >= 0 else { throw MetadataError.unreadable(detail: "Cannot read attribute") }
+        guard size <= 16 << 20 else { throw MetadataError.tooLarge(detail: "Extended attribute") }
         var buffer = [UInt8](repeating: 0, count: size)
-        guard getxattr(path, name, &buffer, size, 0, 0) == size else { return nil }
+        guard getxattr(path, name, &buffer, size, 0, 0) == size else {
+            throw MetadataError.unreadable(detail: "Attribute changed")
+        }
         return buffer
     }
 

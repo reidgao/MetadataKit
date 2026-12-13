@@ -86,6 +86,11 @@ public enum Grounding {
             (fact.field.id.group == Evidence.changeGroup || Findings.kind(of: fact.field.id).map(nameKinds.contains) == true)
                 && !latinWords(quoted(fact.value)).isEmpty
         }
+        // A nearby camera name or date is not evidence for a rewritten person's name.
+        for fact in names where Findings.kind(of: fact.field.id) == .people {
+            let original = fact.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard lowered.contains(original.lowercased()) else { return false }
+        }
         // Numbers quoted exactly count too: "1,000 → 10,000" keeps what matters in "Total: 1,000 USD".
         let said = Set(numbers(in: text))
         return names.isEmpty || names.contains { fact in
@@ -98,7 +103,7 @@ public enum Grounding {
     /// The quoted texts of a recorded change ("“Draft invoice” changed to “Final invoice”"), or the whole value.
     private static func quoted(_ value: String) -> String {
         let ns = value as NSString
-        let quotes = try! NSRegularExpression(pattern: "“([^”]*)”")
+        guard let quotes = try? NSRegularExpression(pattern: "“([^”]*)”") else { return value }
         let inner = quotes.matches(in: value, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
         return inner.isEmpty ? value : inner.joined(separator: " ")
     }
@@ -143,13 +148,14 @@ public enum Grounding {
     /// Every number, so "2004:02:26" and "2004年2月26日" agree, and "10,000" and "10000" too.
     static func numbers(in text: String) -> [Int] {
         let ns = text as NSString
+        guard let thousands else { return [] }
         return thousands.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { m in
             Int(ns.substring(with: m.range).replacingOccurrences(of: ",", with: "").prefix(12))
         }
     }
 
     /// A number with thousands separators, or any run of digits.
-    private static let thousands = try! NSRegularExpression(pattern: "\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+")
+    private static let thousands = try? NSRegularExpression(pattern: "\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+")
 
     /// Words in Latin script that name something. In Chinese, Japanese and Korean every such word does; in
     /// English, French and Spanish a capital inside a sentence marks one; German capitalises every noun, so
@@ -158,7 +164,7 @@ public enum Grounding {
         let code = String(language.prefix(2)).lowercased()
         let everyWord = ["zh", "ja", "ko"].contains(code)
         let capitalsCount = ["en", "fr", "es"].contains(code)
-        let regex = try! NSRegularExpression(pattern: "\\p{Latin}[\\p{Latin}\\p{N}'’-]*")
+        guard let regex = try? NSRegularExpression(pattern: "\\p{Latin}[\\p{Latin}\\p{N}'’-]*") else { return [] }
         let ns = text as NSString
         return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { match in
             // A closing ’ or ' is a quotation mark, not part of the word.

@@ -5,9 +5,9 @@ import Foundation
 enum WordHistory {
     static func read(_ url: URL) -> ChangeHistory? {
         guard let bytes = try? [UInt8](Data(contentsOf: url)), let zip = try? ZipArchive(bytes: bytes),
-              let document = try? zip.read("word/document.xml") else { return nil }
+              let inspection = try? WordCleaner.inspect(zip), let document = try? zip.read(inspection.main) else { return nil }
         let body = DocumentReader.parse(Data(document))
-        let comments = (try? zip.read("word/comments.xml")).flatMap { $0 }.map { CommentReader.parse(Data($0)) } ?? [:]
+        let comments = (try? zip.read(inspection.comments)).flatMap { $0 }.map { CommentReader.parse(Data($0)) } ?? [:]
         var changes: [Change] = []
         func add(_ kind: Change.Kind, place: String, before: String?, after: String?, author: String?, date: Date?) {
             changes.append(Change(id: changes.count, kind: kind, revision: nil, place: ChangeHistory.excerpt(place, limit: 160) ?? "",
@@ -37,7 +37,7 @@ enum WordHistory {
             guard let comment = comments[id] else { continue }
             add(.comment, place: body.commentAnchors[id] ?? "", before: nil, after: comment.text, author: comment.author, date: comment.date)
         }
-        return ChangeHistory(revisions: 0, changes: changes)
+        return ChangeHistory(revisions: 0, changes: changes, totalChangeCount: inspection.recordedCount)
     }
 
     static func date(_ text: String?) -> Date? {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Curated one-click sanitization scenarios so users choose an outcome instead of hand-picking tags.
@@ -63,42 +64,8 @@ public extension BatchPlanner {
 
         guard let overlayTemplate else { return basePlan }
 
-        let templatePlan = planTemplate(
-            url: url,
-            sections: sections,
-            history: history,
-            template: overlayTemplate
-        )
-
-        var edits = basePlan.changes.edits
-        var deletions = basePlan.changes.deletions
-        var additions = basePlan.changes.additions
-
-        // Explicit template edits override preset deletions for those specific fields.
-        for (id, value) in templatePlan.changes.edits {
-            deletions.remove(id)
-            edits[id] = value
-        }
-        deletions.formUnion(templatePlan.changes.deletions)
-        for add in templatePlan.changes.additions where !additions.contains(add) {
-            additions.append(add)
-        }
-
-        let removesHistory = basePlan.removesHistory || templatePlan.removesHistory
-        let merged = Changes(
-            edits: edits,
-            deletions: deletions,
-            additions: additions,
-            removeHistory: removesHistory
-        )
-        return BatchFilePlan(
-            url: url,
-            changes: merged,
-            editCount: edits.count,
-            removalCount: max(basePlan.removalCount, deletions.count),
-            additionCount: additions.count,
-            removesHistory: removesHistory
-        )
+        return planTemplate(url: url, sections: sections, history: history, template: overlayTemplate,
+                            conflictOverride: nil, preset: basePlan)
     }
 }
 
@@ -110,23 +77,54 @@ public extension MetadataFile {
         return ext.isEmpty ? "\(stem)_clean" : "\(stem)_clean.\(ext)"
     }
 
-    /// Creates a non-destructive copy of `source` at `destination` and applies `changes` to the copy,
-    /// leaving `source` completely untouched. Returns any removed fields that remained read-only.
+    /// Build and verify the copy in a private sibling directory. Publication is a single
+    /// exclusive rename, so even a target created during verification is never replaced.
+    /// A custom verifier decides whether any remaining read-only fields are acceptable.
     @discardableResult
     static func exportCleanCopy(
         from source: URL,
         to destination: URL,
         changes: Changes,
-        exiftool: ExifTool
+        exiftool: ExifTool,
+        verify: (@Sendable (URL, [FieldID]) async throws -> Void)? = nil
     ) async throws -> [FieldID] {
+        try Task.checkCancellation()
+        let original = try FileAttributes.times(source, requireRegular: true)
+        guard source.pathExtension.lowercased() == destination.pathExtension.lowercased(),
+              !destination.hasDirectoryPath else {
+            throw MetadataError.notEditable(field: destination.lastPathComponent)
+        }
         let fm = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
+        var st = stat()
+        guard lstat(destination.path, &st) == -1, errno == ENOENT else {
+            throw MetadataError.writeFailed(file: destination.lastPathComponent, code: EEXIST)
         }
-        try fm.copyItem(at: source, to: destination)
-        guard !changes.isEmpty else { return [] }
-        return try await save(destination, changes, exiftool: exiftool)
+        let work = parent.appendingPathComponent(".metadata-\(UUID().uuidString)", isDirectory: true)
+        guard mkdir(work.path, 0o700) == 0 else {
+            throw MetadataError.writeFailed(file: destination.lastPathComponent, code: errno)
+        }
+        defer { try? fm.removeItem(at: work) }
+        let staged = work.appendingPathComponent(source.lastPathComponent)
+        try fm.copyItem(at: source, to: staged)
+        let copied = try FileAttributes.times(staged, requireRegular: true)
+        guard copied.size == original.size else { throw MetadataError.unreadable(detail: "Incomplete copy") }
+        try FileAttributes.verify(source, original: original)
+        let remaining = try await save(staged, changes, exiftool: exiftool)
+        let ready = try FileAttributes.times(staged, requireRegular: true)
+        if let verify {
+            try await verify(staged, remaining)
+        } else {
+            if let first = remaining.first { throw MetadataError.removeFailed(attribute: first.name, code: EIO) }
+            if changes.deletions.isEmpty { _ = try await load(staged, exiftool: exiftool) }
+        }
+        try Task.checkCancellation()
+        try FileAttributes.verify(source, original: original)
+        try FileAttributes.verify(staged, original: ready)
+        guard renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw MetadataError.writeFailed(file: destination.lastPathComponent, code: errno)
+        }
+        return remaining
     }
 }

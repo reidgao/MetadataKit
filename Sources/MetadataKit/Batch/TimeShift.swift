@@ -9,13 +9,17 @@ public struct TimeShiftOffset: Equatable, Sendable {
     }
 
     public init(days: Int = 0, hours: Int = 0, minutes: Int = 0, seconds: Int = 0) {
-        self.seconds = TimeInterval(days * 86_400 + hours * 3_600 + minutes * 60 + seconds)
+        self.seconds = TimeInterval(days) * 86_400 + TimeInterval(hours) * 3_600 + TimeInterval(minutes) * 60 + TimeInterval(seconds)
     }
+
+    /// An offset beyond the supported calendar span cannot produce any valid shifted date.
+    public var isValid: Bool { seconds.isFinite && abs(seconds) <= 301 * 366 * 86_400 }
 
     public var isZero: Bool { seconds == 0 }
 
     /// Human-readable offset string such as `+2h 30m` or `-1d 4h`.
     public var formatted: String {
+        guard isValid else { return "—" }
         if isZero { return "0s" }
         let sign = seconds >= 0 ? "+" : "−"
         var rem = Int(abs(seconds).rounded())
@@ -35,13 +39,13 @@ public struct TimeShiftOffset: Equatable, Sendable {
 /// Pure, deterministic timestamp shifter supporting EXIF (`YYYY:MM:DD HH:MM:SS`), ISO-8601
 /// (`YYYY-MM-DDTHH:MM:SSZ`), PDF (`D:YYYYMMDDHHmmSS`), and file system timestamps.
 public enum MetadataTimeShift {
-    private static let exifRegex = try! NSRegularExpression(
+    private static let exifRegex = try? NSRegularExpression(
         pattern: #"^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})?$"#
     )
-    private static let isoRegex = try! NSRegularExpression(
+    private static let isoRegex = try? NSRegularExpression(
         pattern: #"^(\d{4})-(\d{2})-(\d{2})([ T])(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$"#
     )
-    private static let pdfRegex = try! NSRegularExpression(
+    private static let pdfRegex = try? NSRegularExpression(
         pattern: #"^D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(.*)$"#
     )
 
@@ -49,14 +53,14 @@ public enum MetadataTimeShift {
     /// fractional seconds, and timezone suffix. Returns `nil` if the value is not a recognized date
     /// or is an all-zero placeholder (`0000:00:00 00:00:00`).
     public static func shift(_ value: String, by offset: TimeShiftOffset) -> String? {
-        guard !offset.isZero else { return nil }
+        guard offset.isValid, !offset.isZero else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("0000") else { return nil }
 
         let ns = trimmed as NSString
         let range = NSRange(location: 0, length: ns.length)
 
-        if let m = exifRegex.firstMatch(in: trimmed, range: range),
+        if let m = exifRegex?.firstMatch(in: trimmed, range: range),
            let shifted = shiftComponents(
                year: Int(ns.substring(with: m.range(at: 1))),
                month: Int(ns.substring(with: m.range(at: 2))),
@@ -74,7 +78,7 @@ public enum MetadataTimeShift {
             )
         }
 
-        if let m = isoRegex.firstMatch(in: trimmed, range: range),
+        if let m = isoRegex?.firstMatch(in: trimmed, range: range),
            let shifted = shiftComponents(
                year: Int(ns.substring(with: m.range(at: 1))),
                month: Int(ns.substring(with: m.range(at: 2))),
@@ -93,7 +97,7 @@ public enum MetadataTimeShift {
             )
         }
 
-        if let m = pdfRegex.firstMatch(in: trimmed, range: range),
+        if let m = pdfRegex?.firstMatch(in: trimmed, range: range),
            let shifted = shiftComponents(
                year: Int(ns.substring(with: m.range(at: 1))),
                month: Int(ns.substring(with: m.range(at: 2))),
@@ -120,7 +124,7 @@ public enum MetadataTimeShift {
         offset: TimeShiftOffset,
         includeFileDates: Bool = true
     ) -> BatchFilePlan {
-        guard !offset.isZero else {
+        guard offset.isValid, !offset.isZero else {
             return BatchFilePlan(url: url, changes: Changes(), editCount: 0, removalCount: 0, additionCount: 0, removesHistory: false)
         }
 
@@ -156,14 +160,14 @@ public enum MetadataTimeShift {
               (0...23).contains(h), (0...59).contains(mi), (0...59).contains(s) else { return nil }
 
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        cal.timeZone = .gmt
         var comps = DateComponents()
         comps.year = y; comps.month = mo; comps.day = d
         comps.hour = h; comps.minute = mi; comps.second = s
-        guard let base = cal.date(from: comps) else { return nil }
+        guard comps.isValidDate(in: cal), let base = cal.date(from: comps) else { return nil }
         let shifted = base.addingTimeInterval(seconds)
         let out = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: shifted)
-        guard let oy = out.year, let omo = out.month, let od = out.day,
+        guard let oy = out.year, (1900...2200).contains(oy), let omo = out.month, let od = out.day,
               let oh = out.hour, let omi = out.minute, let os = out.second else { return nil }
         return DateParts(year: oy, month: omo, day: od, hour: oh, minute: omi, second: os)
     }

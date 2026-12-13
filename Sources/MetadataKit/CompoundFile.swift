@@ -133,7 +133,8 @@ struct CompoundFile {
                     let chunk = data[(i * 64)..<min(data.count, (i + 1) * 64)]
                     bytes.replaceSubrange(o..<o + 64, with: chunk + [UInt8](repeating: 0, count: 64 - chunk.count))
                 }
-                start = sectors[0]
+                guard let first = sectors.first else { throw MetadataError.malformed(detail: "Missing allocated sector") }
+                start = first
             } else {
                 let count = (data.count + sectorSize - 1) / sectorSize
                 var sectors: [Int] = []
@@ -144,7 +145,8 @@ struct CompoundFile {
                     let chunk = data[(i * sectorSize)..<min(data.count, (i + 1) * sectorSize)]
                     bytes.replaceSubrange(o..<o + sectorSize, with: chunk + [UInt8](repeating: 0, count: sectorSize - chunk.count))
                 }
-                start = sectors[0]
+                guard let first = sectors.first else { throw MetadataError.malformed(detail: "Missing allocated sector") }
+                start = first
             }
         }
 

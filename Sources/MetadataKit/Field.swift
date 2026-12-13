@@ -1,6 +1,6 @@
 import Foundation
 
-public struct FieldID: Hashable, Sendable {
+public struct FieldID: Hashable, Codable, Sendable {
     public let group: String
     public let name: String
     /// 0 for the tag itself, 1… for further copies ExifTool found elsewhere in the file.
@@ -13,21 +13,21 @@ public struct FieldID: Hashable, Sendable {
     }
 }
 
-public enum FieldKind: Sendable {
+public enum FieldKind: String, Codable, Sendable {
     case text, date, binary
 
-    private static let datePattern = try! NSRegularExpression(
+    private static let datePattern = try? NSRegularExpression(
         pattern: "^\\d{4}[-:]\\d{2}[-:]\\d{2}(?:[ T]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?)?(?:Z|[+-]\\d{2}:?\\d{2})?$")
 
     static func infer(name: String, value: String) -> FieldKind {
         if value.hasPrefix("(Binary data") { return .binary }
         if value.isEmpty { return name.hasSuffix("Date") ? .date : .text }
         let ns = value as NSString
-        return datePattern.firstMatch(in: value, range: NSRange(location: 0, length: ns.length)) != nil ? .date : .text
+        return datePattern?.firstMatch(in: value, range: NSRange(location: 0, length: ns.length)) != nil ? .date : .text
     }
 }
 
-public struct Field: Identifiable, Hashable, Sendable {
+public struct Field: Identifiable, Hashable, Codable, Sendable {
     public let id: FieldID
     public var value: String
     public var isEditable: Bool
@@ -45,7 +45,7 @@ public struct Field: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct FieldSection: Identifiable, Hashable, Sendable {
+public struct FieldSection: Identifiable, Hashable, Codable, Sendable {
     public var title: String
     public var fields: [Field]
     /// True when the whole group can be removed in one go.

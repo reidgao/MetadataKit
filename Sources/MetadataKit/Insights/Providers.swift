@@ -14,6 +14,12 @@ public struct AIProvider: Identifiable, Hashable, Sendable {
     public struct Endpoint: Hashable, Sendable {
         public let label: String
         public let url: URL
+
+        fileprivate init?(label: String, address: String) {
+            guard let url = URL(string: address) else { return nil }
+            self.label = label
+            self.url = url
+        }
     }
 
     public let id: String
@@ -29,35 +35,35 @@ public struct AIProvider: Identifiable, Hashable, Sendable {
 
     public static let openAI = AIProvider(
         id: "openai", name: "OpenAI", style: .openAI,
-        endpoints: [.init(label: "OpenAI", url: URL(string: "https://api.openai.com/v1")!)],
+        endpoints: [Endpoint(label: "OpenAI", address: "https://api.openai.com/v1")].compactMap { $0 },
         needsKey: true, keyPage: URL(string: "https://platform.openai.com/api-keys"), defaultModel: nil)
     public static let anthropic = AIProvider(
         id: "anthropic", name: "Anthropic", style: .anthropic,
-        endpoints: [.init(label: "Anthropic", url: URL(string: "https://api.anthropic.com/v1")!)],
+        endpoints: [Endpoint(label: "Anthropic", address: "https://api.anthropic.com/v1")].compactMap { $0 },
         needsKey: true, keyPage: URL(string: "https://platform.claude.com/settings/keys"), defaultModel: "claude-opus-5-5")
     public static let gemini = AIProvider(
         id: "gemini", name: "Google Gemini", style: .openAI,
-        endpoints: [.init(label: "Google AI Studio", url: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai")!)],
+        endpoints: [Endpoint(label: "Google AI Studio", address: "https://generativelanguage.googleapis.com/v1beta/openai")].compactMap { $0 },
         needsKey: true, keyPage: URL(string: "https://aistudio.google.com/apikey"), defaultModel: nil)
     public static let openRouter = AIProvider(
         id: "openrouter", name: "OpenRouter", style: .openAI,
-        endpoints: [.init(label: "OpenRouter", url: URL(string: "https://openrouter.ai/api/v1")!)],
+        endpoints: [Endpoint(label: "OpenRouter", address: "https://openrouter.ai/api/v1")].compactMap { $0 },
         needsKey: true, keyPage: URL(string: "https://openrouter.ai/keys"), defaultModel: nil)
     public static let kimi = AIProvider(
         id: "kimi", name: "Kimi", style: .openAI,
-        endpoints: [.init(label: "moonshot.cn", url: URL(string: "https://api.moonshot.cn/v1")!),
-                    .init(label: "moonshot.ai", url: URL(string: "https://api.moonshot.ai/v1")!)],
+        endpoints: [Endpoint(label: "moonshot.cn", address: "https://api.moonshot.cn/v1"),
+                    Endpoint(label: "moonshot.ai", address: "https://api.moonshot.ai/v1")].compactMap { $0 },
         needsKey: true, keyPage: URL(string: "https://platform.moonshot.cn/console/api-keys"), defaultModel: nil)
     public static let zai = AIProvider(
         id: "zai", name: "Z.ai GLM", style: .openAI,
-        endpoints: [.init(label: "bigmodel.cn", url: URL(string: "https://open.bigmodel.cn/api/paas/v4")!),
-                    .init(label: "z.ai", url: URL(string: "https://api.z.ai/api/paas/v4")!)],
+        endpoints: [Endpoint(label: "bigmodel.cn", address: "https://open.bigmodel.cn/api/paas/v4"),
+                    Endpoint(label: "z.ai", address: "https://api.z.ai/api/paas/v4")].compactMap { $0 },
         needsKey: true, keyPage: URL(string: "https://open.bigmodel.cn/usercenter/apikeys"), defaultModel: nil)
     /// Any server that speaks OpenAI chat completions: Ollama, LM Studio, a company gateway…
     public static let custom = AIProvider(
         id: "custom", name: "Custom", style: .openAI,
-        endpoints: [.init(label: "Ollama", url: URL(string: "http://localhost:11434/v1")!),
-                    .init(label: "LM Studio", url: URL(string: "http://localhost:1234/v1")!)],
+        endpoints: [Endpoint(label: "Ollama", address: "http://localhost:11434/v1"),
+                    Endpoint(label: "LM Studio", address: "http://localhost:1234/v1")].compactMap { $0 },
         needsKey: false, keyPage: nil, defaultModel: nil)
 
     public static let all: [AIProvider] = [openAI, anthropic, gemini, openRouter, kimi, zai, custom]
@@ -74,6 +80,14 @@ public struct RemoteModel: Sendable {
     /// The calling app's name, which OpenRouter shows in its usage records.
     public let appName: String?
     let session: URLSession
+
+    public static func permits(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = parts.host?.lowercased(), !host.isEmpty, parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil else { return false }
+        return parts.scheme?.lowercased() == "https"
+            || (parts.scheme?.lowercased() == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host))
+    }
 
     public init(provider: AIProvider, baseURL: URL, apiKey: String, model: String, appName: String? = nil, session: URLSession = .shared) {
         self.provider = provider
@@ -148,7 +162,8 @@ enum RemoteClient {
     private static let timeout: TimeInterval = 120
 
     static func respond(_ model: RemoteModel, instructions: String, prompt: String, schemaName: String, schema: JSONValue) async throws -> Data {
-        switch model.provider.style {
+        guard RemoteModel.permits(model.baseURL) else { throw RemoteError.invalidResponse }
+        return switch model.provider.style {
         case .anthropic: try await anthropic(model, instructions: instructions, prompt: prompt, schema: schema)
         case .openAI: try await openAI(model, instructions: instructions, prompt: prompt, schemaName: schemaName, schema: schema)
         }
@@ -156,17 +171,23 @@ enum RemoteClient {
 
     /// The names of the models the key can use.
     static func models(_ model: RemoteModel) async throws -> [String] {
+        guard RemoteModel.permits(model.baseURL) else { throw RemoteError.invalidResponse }
         switch model.provider.style {
         case .openAI:
             let data = try await send(get(model, "models"), model)
-            let list = try? JSONDecoder().decode(ModelList.self, from: data)
-            return (list?.data ?? []).map(\.id).sorted()
+            guard let list = try? JSONDecoder().decode(ModelList.self, from: data) else { throw RemoteError.invalidResponse }
+            return list.data.map(\.id).sorted()
         case .anthropic:
             var ids: [String] = []
             var after: String?
+            var seen: Set<String> = []
             repeat {
-                let path = "models?limit=100" + (after.map { "&after_id=\($0)" } ?? "")
-                let data = try await send(get(model, path), model)
+                var query = [URLQueryItem(name: "limit", value: "100")]
+                if let after {
+                    guard seen.count < 100, seen.insert(after).inserted else { throw RemoteError.invalidResponse }
+                    query.append(URLQueryItem(name: "after_id", value: after))
+                }
+                let data = try await send(get(model, "models", query: query), model)
                 guard let page = try? JSONDecoder().decode(ModelList.self, from: data) else { throw RemoteError.invalidResponse }
                 ids += page.data.map(\.id)
                 after = page.has_more == true ? page.last_id : nil
@@ -254,18 +275,16 @@ enum RemoteClient {
 
     // MARK: HTTP
 
-    private static func url(_ model: RemoteModel, _ path: String) -> URL {
-        URL(string: model.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/" + path)!
-    }
-
-    private static func get(_ model: RemoteModel, _ path: String) -> URLRequest {
-        var request = URLRequest(url: url(model, path), timeoutInterval: timeout)
+    private static func get(_ model: RemoteModel, _ path: String, query: [URLQueryItem] = []) -> URLRequest {
+        var url = model.baseURL.appending(path: path)
+        if !query.isEmpty { url.append(queryItems: query) }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         authorize(&request, model)
         return request
     }
 
     private static func post(_ model: RemoteModel, _ path: String, body: JSONValue) -> URLRequest {
-        var request = URLRequest(url: url(model, path), timeoutInterval: timeout)
+        var request = URLRequest(url: model.baseURL.appending(path: path), timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONEncoder().encode(body)
@@ -286,8 +305,15 @@ enum RemoteClient {
         }
     }
 
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     private static func send(_ request: URLRequest, _ model: RemoteModel) async throws -> Data {
-        let (data, response) = try await model.session.data(for: request)
+        let (data, response) = try await model.session.data(for: request, delegate: NoRedirect())
         guard let http = response as? HTTPURLResponse else { throw RemoteError.invalidResponse }
         switch http.statusCode {
         case 200..<300: return data

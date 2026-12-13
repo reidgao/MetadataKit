@@ -61,6 +61,18 @@ private func json(_ data: Data) -> [String: Any] { (try? JSONSerialization.jsonO
         RemoteModel(provider: provider, baseURL: URL(string: "https://\(host)/v1")!, apiKey: key, model: model, session: Stub.session)
     }
 
+    @Test func credentialsRequireSecureTransport() async throws {
+        for raw in ["http://api.example.com", "https://user@example.com", "https://example.com/?key=secret", "file:///tmp"] {
+            let url = try #require(URL(string: raw))
+            #expect(!RemoteModel.permits(url))
+            let remote = RemoteModel(provider: .openAI, baseURL: url, apiKey: "example", model: "m", session: Stub.session)
+            await #expect(throws: RemoteError.invalidResponse) { try await RemoteClient.models(remote) }
+        }
+        for raw in ["http://localhost:8080/v1", "http://127.0.0.1", "https://example.com/v1"] {
+            #expect(RemoteModel.permits(try #require(URL(string: raw))))
+        }
+    }
+
     private static let schema = Shapes.reading.schema
 
     @Test func openAIAsksForStrictJSONAndReadsFencedReplies() async throws {

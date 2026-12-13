@@ -32,6 +32,10 @@ struct ZipArchive {
         if total == 0xFFFF || cdOffset == 0xFFFF_FFFF { throw MetadataError.tooLarge(detail: "ZIP64") }
         comment = bytes.slice(eocd + 22, bytes.u16(eocd + 20))
 
+        guard cdOffset <= eocd else { throw MetadataError.malformed(detail: "ZIP central directory offset") }
+        var xmlSize = 0
+        var names = Set<String>()
+        var offsets = Set<Int>()
         var p = cdOffset
         for _ in 0..<total {
             guard bytes.u32(p) == 0x0201_4b50 else { throw MetadataError.malformed(detail: "Corrupt ZIP directory") }
@@ -39,7 +43,16 @@ struct ZipArchive {
             let record = bytes.slice(p, 46 + n + m + k)
             guard record.count == 46 + n + m + k else { throw MetadataError.malformed(detail: "Corrupt ZIP directory") }
             let name = String(decoding: record[46..<46 + n], as: UTF8.self)
-            entries.append(Entry(name: name, record: record, localOffset: record.u32(42)))
+            let entry = Entry(name: name, record: record, localOffset: record.u32(42))
+            guard names.insert(name).inserted, offsets.insert(entry.localOffset).inserted,
+                  entry.localOffset + 30 <= cdOffset, bytes.u32(entry.localOffset) == 0x0403_4b50 else {
+                throw MetadataError.malformed(detail: "Invalid or duplicate ZIP entry")
+            }
+            if name.hasSuffix(".xml") || name.hasSuffix(".rels") {
+                xmlSize += entry.uncompressedSize
+                guard xmlSize <= 256 << 20 else { throw MetadataError.tooLarge(detail: "Total XML size") }
+            }
+            entries.append(entry)
             p += record.count
         }
     }
@@ -51,16 +64,24 @@ struct ZipArchive {
         let h = e.localOffset
         guard bytes.u32(h) == 0x0403_4b50 else { throw MetadataError.malformed(detail: "Corrupt ZIP entry") }
         let start = h + 30 + bytes.u16(h + 26) + bytes.u16(h + 28)
+        guard e.flags & 1 == 0, start + e.compressedSize <= cdOffset,
+              String(decoding: bytes.slice(h + 30, bytes.u16(h + 26)), as: UTF8.self) == name else {
+            throw MetadataError.malformed(detail: "Inconsistent ZIP entry")
+        }
+        guard e.uncompressedSize <= 64 << 20, e.compressedSize <= 65 << 20 else {
+            throw MetadataError.tooLarge(detail: "ZIP entry")
+        }
         let raw = bytes.slice(start, e.compressedSize)
+        let output: [UInt8]
         switch e.method {
-        case 0: return raw
-        case 8:
-            guard let out = try? (Data(raw) as NSData).decompressed(using: .zlib) else {
-                throw MetadataError.malformed(detail: "Cannot decompress \(name)")
-            }
-            return [UInt8](out as Data)
+        case 0: output = raw
+        case 8: output = try Inflate.raw(raw, limit: e.uncompressedSize)
         default: throw MetadataError.unsupportedCompression(detail: "ZIP method \(e.method)")
         }
+        guard output.count == e.uncompressedSize, Int(Self.crc32(output)) == e.record.u32(16) else {
+            throw MetadataError.malformed(detail: "Corrupt ZIP data")
+        }
+        return output
     }
 
     /// Returns a new archive in which `replacements` are rewritten (or appended when missing) and
@@ -72,7 +93,11 @@ struct ZipArchive {
         var records: [Int: [UInt8]] = [:]
 
         for (i, e) in ordered.enumerated() where !removing.contains(e.name) {
+            try Task.checkCancellation()
             let end = i + 1 < ordered.count ? ordered[i + 1].localOffset : cdOffset
+            guard e.localOffset + 30 + bytes.u16(e.localOffset + 26) + bytes.u16(e.localOffset + 28) + e.compressedSize <= end else {
+                throw MetadataError.malformed(detail: "Overlapping ZIP entries")
+            }
             var record = e.record
             record.put32(out.count, at: 42)
             if let data = replacements[e.name] {
@@ -138,7 +163,10 @@ struct ZipArchive {
 
         let newCD = out.count
         let kept = entries.filter { !removing.contains($0.name) }
-        for e in kept { out += records[e.localOffset]! }
+        for e in kept {
+            guard let record = records[e.localOffset] else { throw MetadataError.malformed(detail: "Missing ZIP record") }
+            out += record
+        }
         for r in added { out += r }
         let cdSize = out.count - newCD
 

@@ -9,34 +9,214 @@ public enum MetadataFile {
 
     // MARK: Loading
 
-    public static func load(_ url: URL, exiftool: ExifTool) async throws -> [FieldSection] {
+    /// Strict inspection rejects incomplete ExifTool reads, including a present but unreadable sidecar.
+    public static func load(_ url: URL, exiftool: ExifTool, strict: Bool = false) async throws -> [FieldSection] {
         let ext = url.pathExtension.lowercased()
         let content: [FieldSection]
         if let kind = OfficeKind(pathExtension: ext) {
-            let bytes = try [UInt8](Data(contentsOf: url))
-            let entries = try kind == .ooxml ? OOXML.read(bytes) : OLE.read(bytes)
-            var office = [OfficeSection.summary, OfficeSection.document, OfficeSection.custom].compactMap { section in
-                let fields = entries.filter { $0.section == section }.map {
-                    Field(id: FieldID(group: section, name: $0.name), value: $0.value, isEditable: $0.editable, isDeletable: $0.deletable)
-                }
-                return fields.isEmpty ? nil : FieldSection(title: section, fields: fields)
-            }
-            if kind == .ooxml {
-                let extras = OOXML.readExtras(bytes)
-                if !extras.isEmpty { office.append(FieldSection(title: "OOXML", fields: extras)) }
-            } else if let compound = try? CompoundFile(bytes: bytes) {
-                let msdoc = MSDoc.read(compound)
-                if !msdoc.isEmpty { office.append(FieldSection(title: MSDoc.group, fields: msdoc)) }
-            }
-            content = office
+            content = try loadOfficeSections(url, kind: kind)
         } else {
-            content = try await exifSections(url, ext: ext, exiftool: exiftool)
+            content = try await exifSections(url, ext: ext, exiftool: exiftool, strict: strict)
         }
         return content + (try FileAttributes.sections(url))
     }
 
-    private static func exifSections(_ url: URL, ext: String, exiftool: ExifTool) async throws -> [FieldSection] {
-        var fields = try await exiftool.read(url)
+    /// Loads metadata sections for a chunk of files in parallel, batching ExifTool reads, companion `.xmp`
+    /// sidecars, and `Group:all` writability checks into minimal IPC calls while producing identical results to `load`.
+    public static func loadBatch(_ urls: [URL], exiftool: ExifTool, fastScan: Bool = false) async -> [URL: Result<[FieldSection], Error>] {
+        guard !urls.isEmpty, !Task.isCancelled else { return [:] }
+        if urls.count == 1, let only = urls.first {
+            if let kind = OfficeKind(pathExtension: only.pathExtension.lowercased()) {
+                do {
+                    return [only: .success(try loadOfficeSections(only, kind: kind) + FileAttributes.sections(only))]
+                } catch {
+                    return [only: .failure(error)]
+                }
+            }
+            if !fastScan && !ExifTool.videoContainerExtensions.contains(only.pathExtension.lowercased()) {
+                do {
+                    return [only: .success(try await load(only, exiftool: exiftool))]
+                } catch {
+                    return [only: .failure(error)]
+                }
+            }
+            // Fall through to cancellable batch path for fastScan / video single-item chunks.
+        }
+
+        var results: [URL: Result<[FieldSection], Error>] = [:]
+        results.reserveCapacity(urls.count)
+
+        var officeItems: [(url: URL, kind: OfficeKind)] = []
+        var exifURLs: [URL] = []
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            if let kind = OfficeKind(pathExtension: ext) {
+                officeItems.append((url, kind))
+            } else {
+                exifURLs.append(url)
+            }
+        }
+
+        // 1. Parse Office documents off-actor (pure Swift, zero ExifTool needed).
+        if !officeItems.isEmpty {
+            let officeResults: [(URL, Result<[FieldSection], Error>)] = await Task.detached(priority: .utility) {
+                officeItems.map { item in
+                    do {
+                        let sections = try loadOfficeSections(item.url, kind: item.kind) + FileAttributes.sections(item.url)
+                        return (item.url, .success(sections))
+                    } catch {
+                        return (item.url, .failure(error))
+                    }
+                }
+            }.value
+            for (url, res) in officeResults {
+                results[url] = res
+            }
+        }
+
+        guard !exifURLs.isEmpty else { return results }
+
+        // 2. Batch-read all non-Office files via a single ExifTool IPC command.
+        let rawFieldResults = await exiftool.readBatch(exifURLs, fastScan: fastScan)
+        if Task.isCancelled { return [:] }
+
+        // 3. Locate companion `.xmp` sidecars off-actor, then batch-read them in one read-only IPC call.
+        let sidecarDiscovery: (byMedia: [URL: URL], unique: [URL]) = await Task.detached(priority: .utility) {
+            var sidecarByMedia: [URL: URL] = [:]
+            var uniqueSidecars: [URL] = []
+            var seenSidecars: Set<URL> = []
+            for url in exifURLs {
+                if case .success = rawFieldResults[url], let sidecar = PhotoPeople.sidecarURL(for: url) {
+                    sidecarByMedia[url] = sidecar
+                    if seenSidecars.insert(sidecar).inserted {
+                        uniqueSidecars.append(sidecar)
+                    }
+                }
+            }
+            return (sidecarByMedia, uniqueSidecars)
+        }.value
+        let sidecarByMedia = sidecarDiscovery.byMedia
+        let sidecarFieldsByURL = sidecarDiscovery.unique.isEmpty ? [:] : await exiftool.readReadOnlyBatch(sidecarDiscovery.unique)
+        if Task.isCancelled { return [:] }
+
+        // 4. Prepare per-file grouped sections off-actor (including PDF native info enrichment) and collect all groups.
+        struct PreparedFile: Sendable {
+            let url: URL
+            let ext: String
+            let locked: Bool
+            let groups: [String]
+            let byGroup: [String: [Field]]
+            let sidecarSection: FieldSection?
+        }
+
+        let preparedOutcome: (prepared: [PreparedFile], failed: [(URL, Error)], allGroupPairs: [String]) = await Task.detached(priority: .utility) {
+            var prepared: [PreparedFile] = []
+            var failed: [(URL, Error)] = []
+            var groupPairSet: Set<String> = []
+            prepared.reserveCapacity(exifURLs.count)
+
+            for url in exifURLs {
+                guard let outcome = rawFieldResults[url] else {
+                    failed.append((url, MetadataError.unreadable(detail: "ExifTool returned no result for \(url.lastPathComponent)")))
+                    continue
+                }
+                switch outcome {
+                case .failure(let error):
+                    failed.append((url, error))
+                case .success(let rawFields):
+                    do {
+                        let ext = url.pathExtension.lowercased()
+                        let arranged = try arrangeExifFields(rawFields, url: url, ext: ext)
+                        let sidecarRaw = sidecarByMedia[url].flatMap { sidecarFieldsByURL[$0] }
+                        let sidecarSection = sidecarRaw.flatMap { buildSidecarSection(from: $0, existingFields: arranged.allFields) }
+                        for g in arranged.groups {
+                            groupPairSet.insert("\(g):all")
+                        }
+                        prepared.append(PreparedFile(
+                            url: url,
+                            ext: ext,
+                            locked: arranged.locked,
+                            groups: arranged.groups,
+                            byGroup: arranged.byGroup,
+                            sidecarSection: sidecarSection
+                        ))
+                    } catch {
+                        failed.append((url, error))
+                    }
+                }
+            }
+            return (prepared, failed, Array(groupPairSet))
+        }.value
+
+        for (url, error) in preparedOutcome.failed {
+            results[url] = .failure(error)
+        }
+
+        // 5. Resolve `Group:all` writability & per-file rejections ONCE for the entire chunk.
+        let writableAllGroups = (try? await exiftool.writable(preparedOutcome.allGroupPairs)) ?? []
+        let rejectedByURL = await exiftool.rejections(for: preparedOutcome.prepared.map(\.url))
+
+        // 6. Finalize sections and attach POSIX FileAttributes in parallel off-actor.
+        let finalized: [(URL, Result<[FieldSection], Error>)] = await Task.detached(priority: .utility) {
+            let trailing = ExifTool.trailingGroups
+            return preparedOutcome.prepared.map { item in
+                let rejected = rejectedByURL[item.url] ?? []
+                let deletable = writableAllGroups.subtracting(rejected)
+                var sections = item.groups.map { g in
+                    FieldSection(
+                        title: g,
+                        fields: item.byGroup[g] ?? [],
+                        isGroupDeletable: !trailing.contains(g) && !ExifTool.isStructural(g) && !item.locked && (item.ext != "pdf" || pdfWritable(g))
+                            && deletable.contains("\(g):all")
+                    )
+                }
+                if let sidecarSection = item.sidecarSection {
+                    if let insertIdx = sections.firstIndex(where: { trailing.contains($0.title) }) {
+                        sections.insert(sidecarSection, at: insertIdx)
+                    } else {
+                        sections.append(sidecarSection)
+                    }
+                }
+                do {
+                    return (item.url, .success(sections + (try FileAttributes.sections(item.url))))
+                } catch {
+                    return (item.url, .failure(error))
+                }
+            }
+        }.value
+
+        for (url, res) in finalized {
+            results[url] = res
+        }
+
+        return results
+    }
+
+    private static func loadOfficeSections(_ url: URL, kind: OfficeKind) throws -> [FieldSection] {
+        let bytes = try [UInt8](Data(contentsOf: url))
+        let entries = try kind == .ooxml ? OOXML.read(bytes) : OLE.read(bytes)
+        var office = [OfficeSection.summary, OfficeSection.document, OfficeSection.custom].compactMap { section in
+            let fields = entries.filter { $0.section == section }.map {
+                Field(id: FieldID(group: section, name: $0.name), value: $0.value, isEditable: $0.editable, isDeletable: $0.deletable)
+            }
+            return fields.isEmpty ? nil : FieldSection(title: section, fields: fields)
+        }
+        if kind == .ooxml {
+            let extras = OOXML.readExtras(bytes)
+            if !extras.isEmpty { office.append(FieldSection(title: "OOXML", fields: extras)) }
+        } else if let compound = try? CompoundFile(bytes: bytes) {
+            let msdoc = MSDoc.read(compound)
+            if !msdoc.isEmpty { office.append(FieldSection(title: MSDoc.group, fields: msdoc)) }
+        }
+        return office
+    }
+
+    private static func arrangeExifFields(
+        _ inputFields: [Field],
+        url: URL,
+        ext: String
+    ) throws -> (groups: [String], byGroup: [String: [Field]], allFields: [Field], locked: Bool) {
+        var fields = inputFields
         var placeholders: [FieldID] = []
         var locked = false
         if ext == "pdf" {
@@ -68,36 +248,103 @@ public enum MetadataFile {
             fields.first { $0.id == id } ?? Field(id: id, value: "", isEditable: true, isDeletable: false)
         }
         let rest = fields.filter { f in !placeholders.contains(f.id) }
+        let combined = head + rest
 
         var order: [String] = []
         var byGroup: [String: [Field]] = [:]
-        for f in head + rest {
+        for f in combined {
             if byGroup[f.id.group] == nil { order.append(f.id.group) }
             byGroup[f.id.group, default: []].append(f)
         }
+        // ExifTool computes these values from a Perl hash. Different workers enumerate
+        // the same derived fields in different orders, even on consecutive identical reads.
+        byGroup["Composite"]?.sort { ($0.id.name, $0.id.copy) < ($1.id.name, $1.id.copy) }
         let trailing = ExifTool.trailingGroups
         let groups = order.filter { !trailing.contains($0) } + ["File", "Composite"].filter { order.contains($0) }
-        let deletable = try await exiftool.writable(groups.map { "\($0):all" }).subtracting(exiftool.rejections(for: url))
-        return groups.map { g in
+        return (groups, byGroup, combined, locked)
+    }
+
+    private static func exifSections(_ url: URL, ext: String, exiftool: ExifTool, strict: Bool) async throws -> [FieldSection] {
+        let fields = try await exiftool.read(url, strict: strict)
+        let arranged = try arrangeExifFields(fields, url: url, ext: ext)
+        let trailing = ExifTool.trailingGroups
+        let deletable = try await exiftool.writable(arranged.groups.map { "\($0):all" }).subtracting(exiftool.rejections(for: url))
+        var sections = arranged.groups.map { g in
             FieldSection(
-                title: g, fields: byGroup[g]!,
-                isGroupDeletable: !trailing.contains(g) && !ExifTool.isStructural(g) && !locked && (ext != "pdf" || pdfWritable(g))
+                title: g, fields: arranged.byGroup[g] ?? [],
+                isGroupDeletable: !trailing.contains(g) && !ExifTool.isStructural(g) && !arranged.locked && (ext != "pdf" || pdfWritable(g))
                     && deletable.contains("\(g):all"))
         }
+
+        if let sidecarSection = try await loadSidecarSection(for: url, existingFields: arranged.allFields, exiftool: exiftool, strict: strict) {
+            if let insertIdx = sections.firstIndex(where: { trailing.contains($0.title) }) {
+                sections.insert(sidecarSection, at: insertIdx)
+            } else {
+                sections.append(sidecarSection)
+            }
+        }
+        return sections
+    }
+
+    /// Reads companion `.xmp` sidecar metadata (e.g. Apple Photos "Export IPTC as XMP" or Lightroom sidecars)
+    /// as a read-only section so people, titles, descriptions, keywords, and locations stored in the sidecar
+    /// are immediately visible alongside the media file.
+    private static func loadSidecarSection(for url: URL, existingFields: [Field], exiftool: ExifTool, strict: Bool) async throws -> FieldSection? {
+        guard let sidecar = PhotoPeople.sidecarURL(for: url) else { return nil }
+        do {
+            let raw = try await exiftool.read(sidecar, strict: strict)
+            return buildSidecarSection(from: raw, existingFields: existingFields)
+        } catch {
+            if strict || error is CancellationError { throw error }
+            return nil
+        }
+    }
+
+    private static func buildSidecarSection(from raw: [Field], existingFields: [Field]) -> FieldSection? {
+        let existingPairs = Set(existingFields.compactMap { field -> String? in
+            let v = field.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !v.isEmpty else { return nil }
+            return "\(field.id.name)\u{0}\(v)"
+        })
+
+        var seenNames: [String: Int] = [:]
+        var sidecarFields: [Field] = []
+        for field in raw {
+            guard field.id.group.hasPrefix("XMP") || field.id.group.hasPrefix("IPTC") else { continue }
+            if field.id.group == "XMP-x" && field.id.name == "XMPToolkit" { continue }
+            let trimmed = field.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if existingPairs.contains("\(field.id.name)\u{0}\(trimmed)") { continue }
+
+            let copy = seenNames[field.id.name, default: 0]
+            seenNames[field.id.name] = copy + 1
+            sidecarFields.append(Field(
+                id: FieldID(group: PhotoPeople.sidecarSectionTitle, name: field.id.name, copy: copy),
+                value: field.value,
+                isEditable: false,
+                isDeletable: false,
+                kind: field.kind,
+                label: field.label
+            ))
+        }
+        guard !sidecarFields.isEmpty else { return nil }
+        return FieldSection(title: PhotoPeople.sidecarSectionTitle, fields: sidecarFields, isGroupDeletable: false)
     }
 
     private static func pdfWritable(_ group: String) -> Bool { group == "PDF" || group.hasPrefix("XMP") }
 
-    /// Names that can be offered when adding a field.
+    private static let officeFieldNames: [String] = Array(Set(OfficeNames.summary + OfficeNames.document + [
+        "Application", "AppVersion", "Template", "RevisionNumber", "LastPrinted",
+        "Pages", "Words", "Characters", "Lines", "Paragraphs", "Slides",
+        "HyperlinkBase", "ContentStatus", "ContentType", "Language",
+    ])).sorted()
+
+    /// Names that can be offered when adding a field. Cached and shared to avoid per-document copies.
     public static func fieldNames(for url: URL, exiftool: ExifTool) async -> [String] {
         if OfficeKind(pathExtension: url.pathExtension) != nil {
-            return Array(Set(OfficeNames.summary + OfficeNames.document + [
-                "Application", "AppVersion", "Template", "RevisionNumber", "LastPrinted",
-                "Pages", "Words", "Characters", "Lines", "Paragraphs", "Slides",
-                "HyperlinkBase", "ContentStatus", "ContentType", "Language",
-            ])).sorted()
+            return officeFieldNames
         }
-        return ((try? await exiftool.tagNames()) ?? []).sorted()
+        return (try? await exiftool.sortedTagNames()) ?? []
     }
 
     /// Extracts embedded preview or cover image bytes for a binary image field, when readable.
@@ -145,24 +392,31 @@ public enum MetadataFile {
     @discardableResult
     public static func save(_ url: URL, _ changes: Changes, exiftool: ExifTool) async throws -> [FieldID] {
         guard !changes.isEmpty else { return [] }
-        let original = try FileAttributes.times(url)
+        try Task.checkCancellation()
+        let original = try FileAttributes.times(url, requireRegular: true)
         let (system, content) = changes.partitioned { $0 == FileAttributes.systemGroup || $0 == FileAttributes.xattrGroup }
-        var unremoved: [FieldID] = []
+        let edits = try FileAttributes.SystemEdits(system)
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("metadata-\(UUID().uuidString)")
         if !content.isEmpty {
-            let work = FileManager.default.temporaryDirectory.appendingPathComponent("metadata-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: work) }
-            var produced = content.hasFieldChanges ? try await produce(url, content, exiftool: exiftool, work: work) : nil
-            if content.removeHistory,
-               let cleaned = try HistoryCleaner.clean([UInt8](Data(contentsOf: produced ?? url)), pathExtension: url.pathExtension) {
-                let target = work.appendingPathComponent("without-history-" + url.lastPathComponent)
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        defer { if !content.isEmpty { try? FileManager.default.removeItem(at: work) } }
+        var produced = content.hasFieldChanges ? try await produce(url, content, exiftool: exiftool, work: work) : nil
+        if content.removeHistory {
+            guard HistoryCleaner.supports(url) else { throw MetadataError.unsupportedStructure(detail: "History") }
+            if let cleaned = try HistoryCleaner.clean([UInt8](Data(contentsOf: produced ?? url)), pathExtension: url.pathExtension) {
+                let target = work.appendingPathComponent("history").appendingPathExtension(url.pathExtension)
                 try Data(cleaned).write(to: target)
                 produced = target
             }
-            unremoved = try await leftovers(content.deletions, in: produced ?? url, exiftool: exiftool)
-            if let produced { try FileAttributes.overwrite(url, with: produced, times: original) }
+            guard let history = ChangeHistory.read(produced ?? url), !history.hasRecordedChanges else {
+                throw MetadataError.historyWouldChangeContent
+            }
         }
-        try FileAttributes.apply(system, to: url, original: original)
+        let unremoved = try await leftovers(content.deletions, in: produced ?? url, exiftool: exiftool)
+        if produced != nil || !system.isEmpty {
+            try FileAttributes.commit(url, with: produced, original: original, edits: edits)
+        }
         await exiftool.reject(unremoved, in: url)
         return unremoved
     }
@@ -227,7 +481,9 @@ public enum MetadataFile {
         try await exiftool.write(first, arguments: args)
 
         let prints = try await exiftool.fingerprints([url, first])
-        let before = prints[0], after = prints[1]
+        guard prints.count == 2, let before = prints.first, let after = prints.last else {
+            throw MetadataError.unreadable(detail: "Missing fingerprints")
+        }
         var fixes: [String] = []
         if after.toolkit != before.toolkit, !touchesToolkit(changes) { fixes.append("-XMP-x:XMPToolkit=\(before.toolkit ?? "")") }
         if let digest = before.digest, digest == before.currentDigest, after.currentDigest != before.currentDigest,
@@ -267,12 +523,13 @@ public enum MetadataFile {
         }
         for f in changes.additions where !f.name.isEmpty {
             let parts = f.name.split(separator: ":", maxSplits: 1).map(String.init)
-            if parts.count == 2, parts[0].hasPrefix("XMP") {
+            guard let group = parts.first else { throw MetadataError.invalidTagName(f.name) }
+            if parts.count == 2, group.hasPrefix("XMP") {
                 xmp.additions.append(f)
-            } else if parts.count == 1 || parts[0] == "PDF", let tag = parts.last {
+            } else if parts.count == 1 || group == "PDF", let tag = parts.last {
                 sets.append(.set(tag: tag, text: f.value))
             } else {
-                throw unsupported(parts[0])
+                throw unsupported(group)
             }
         }
 
@@ -299,6 +556,7 @@ public enum MetadataFile {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let copy = dir.appendingPathComponent(url.lastPathComponent)
         try FileManager.default.copyItem(at: url, to: copy)
+        _ = try FileAttributes.times(copy, requireRegular: true)
         return copy
     }
 }

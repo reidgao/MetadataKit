@@ -142,10 +142,10 @@ public enum AuthenticityAnalyzer {
         }
 
         // 3. Recoverable revisions / tracked changes
-        if let history, (history.revisions > 1 || !history.changes.isEmpty) {
+        if let history, history.hasRecordedChanges {
             let desc = history.revisions > 1
-                ? "\(history.revisions) embedded revisions and \(history.changes.count) recorded change(s) remain recoverable."
-                : "\(history.changes.count) tracked change(s) or comment(s) remain inside the document."
+                ? "\(history.revisions) embedded revisions and \(history.recordedChangeCount) recorded change(s) remain recoverable."
+                : "\(history.recordedChangeCount) tracked change(s) or comment(s) remain inside the document."
             signals.append(AuthenticitySignal(
                 kind: .hiddenRevisions,
                 severity: .high,
@@ -191,8 +191,8 @@ public enum AuthenticityAnalyzer {
             signals.append(AuthenticitySignal(
                 kind: .c2paCredentials,
                 severity: .info,
-                title: "C2PA Content Credentials present",
-                detail: "Contains embedded C2PA / JUMBF provenance manifest."
+                title: String(localized: "C2PA marker detected", bundle: MetadataError.messages),
+                detail: String(localized: "The signature and issuer were not verified.", bundle: MetadataError.messages)
             ))
         }
 
@@ -231,10 +231,17 @@ public enum AuthenticityAnalyzer {
     }
 
     private static func measureThumbnailDivergence(mainImageURL: URL, thumbnailData: Data) -> ThumbnailDiff? {
-        guard let mainSrc = CGImageSourceCreateWithURL(mainImageURL as CFURL, nil),
-              let mainImg = CGImageSourceCreateImageAtIndex(mainSrc, 0, nil),
-              let thumbSrc = CGImageSourceCreateWithData(thumbnailData as CFData, nil),
-              let thumbImg = CGImageSourceCreateImageAtIndex(thumbSrc, 0, nil) else { return nil }
+        let sourceOpts: CFDictionary = [kCGImageSourceShouldCache: false] as CFDictionary
+        let thumbOpts: CFDictionary = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: 256,
+        ] as CFDictionary
+        guard let mainSrc = CGImageSourceCreateWithURL(mainImageURL as CFURL, sourceOpts),
+              let mainImg = CGImageSourceCreateThumbnailAtIndex(mainSrc, 0, thumbOpts),
+              let thumbSrc = CGImageSourceCreateWithData(thumbnailData as CFData, sourceOpts),
+              let thumbImg = CGImageSourceCreateThumbnailAtIndex(thumbSrc, 0, thumbOpts) else { return nil }
 
         let mainAspect = Double(mainImg.width) / max(1, Double(mainImg.height))
         let thumbAspect = Double(thumbImg.width) / max(1, Double(thumbImg.height))

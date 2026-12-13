@@ -2,8 +2,8 @@ import Foundation
 import PDFKit
 
 /// One change a file still records: a value that was replaced, text that was added or removed, a comment.
-public struct Change: Identifiable, Hashable, Sendable {
-    public enum Kind: String, CaseIterable, Sendable {
+public struct Change: Identifiable, Hashable, Codable, Sendable {
+    public enum Kind: String, CaseIterable, Codable, Sendable {
         /// A document property such as Title or Producer.
         case property
         /// A line of page text.
@@ -39,17 +39,21 @@ public struct Change: Identifiable, Hashable, Sendable {
 }
 
 /// The changes a file keeps a record of.
-public struct ChangeHistory: Equatable, Sendable {
+public struct ChangeHistory: Equatable, Codable, Sendable {
     /// Revisions of a PDF, 1 when it was saved once; 0 for formats without revisions.
     public var revisions: Int
     public var changes: [Change]
+    /// Word may contain formatting-only marks or changes in other parts that are absent from the preview.
+    var totalChangeCount: Int? = nil
+    public var recordedChangeCount: Int { totalChangeCount ?? changes.count }
+    public var hasRecordedChanges: Bool { revisions > 1 || recordedChangeCount > 0 }
     /// Earlier versions are still inside the file, so anyone can open them.
     public var earlierVersionsRecoverable: Bool { revisions > 1 }
 
     /// The history of a PDF or Word file, or nil for other formats and files that cannot be read.
     public static func read(_ url: URL) -> ChangeHistory? {
         switch url.pathExtension.lowercased() {
-        case "pdf": PDFHistory.read(url)
+        case "pdf": PDFHistory.inspect(url).history
         case "docx", "docm", "dotx", "dotm": WordHistory.read(url)
         default: nil
         }
@@ -84,17 +88,46 @@ enum PDFHistory {
         let date: Date?
     }
 
-    static func read(_ url: URL) -> ChangeHistory? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    /// Compare adjacent snapshots once, retaining only the current snapshot and lightweight
+    /// descriptors. Keep all revision boundaries even when the human-readable preview is capped.
+    static func inspect(_ url: URL) -> (history: ChangeHistory?, versions: [HistoricalVersion]) {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return (nil, []) }
         let ends = revisionEnds(in: data)
-        let snapshots = ends.compactMap { end in PDFDocument(data: data.prefix(end)).map(snapshot) }
-        guard !snapshots.isEmpty else { return nil }
+        guard !ends.isEmpty, ends.count <= 512 else { return (nil, []) }
         var changes: [Change] = []
-        for (index, pair) in zip(snapshots, snapshots.dropFirst()).enumerated() {
-            changes += compare(pair.0, pair.1, revision: index + 2, startingAt: changes.count)
-            if changes.count > maxChanges { break }
+        var versions: [HistoricalVersion] = []
+        var previous: Snapshot?
+        var count = 0
+        for (index, end) in ends.enumerated() {
+            guard !Task.isCancelled else { return (nil, []) }
+            let valid = autoreleasepool {
+                guard let doc = PDFDocument(data: data.prefix(end)), !doc.isLocked, doc.pageCount > 0 else { return false }
+                if ends.count == 1 { return doc.page(at: 0) != nil }
+                let current = snapshot(doc)
+                guard current.pages.count == doc.pageCount else { return false }
+                let diff = previous.map { compare($0, current, revision: index + 1, startingAt: count) } ?? []
+                count += diff.count
+                changes.append(contentsOf: diff.prefix(maxChanges - changes.count))
+                previous = current
+                let attrs = doc.documentAttributes ?? [:]
+                func text(_ key: PDFDocumentAttribute) -> String? {
+                    guard let value = attrs[key] as? String, !value.isEmpty else { return nil }
+                    return value
+                }
+                let date = attrs[PDFDocumentAttribute.modificationDateAttribute] as? Date
+                    ?? attrs[PDFDocumentAttribute.creationDateAttribute] as? Date
+                versions.append(HistoricalVersion(
+                    id: "pdf-rev-\(index + 1)", index: index + 1, source: .pdfRevision,
+                    role: index == 0 ? .original : (index == ends.count - 1 ? .current : .revision),
+                    date: date, author: text(.authorAttribute), software: text(.producerAttribute) ?? text(.creatorAttribute),
+                    title: text(.titleAttribute), pageCount: doc.pageCount, byteCount: end, changeCount: diff.count,
+                    fileSuffix: "v\(index + 1)", byteEnd: end, cutoff: nil, acceptAllTrackedChanges: false
+                ))
+                return true
+            }
+            guard valid else { return (nil, []) }
         }
-        return ChangeHistory(revisions: snapshots.count, changes: Array(changes.prefix(maxChanges)))
+        return (ChangeHistory(revisions: ends.count, changes: changes, totalChangeCount: count), versions)
     }
 
     /// Where each genuine revision ends.
@@ -109,10 +142,15 @@ enum PDFHistory {
             let bytes = raw.bindMemory(to: UInt8.self)
             var i = 0
             while i + marker.count <= bytes.count {
-                if bytes[i] == marker[0], Array(bytes[i..<i + marker.count]) == marker { rawEnds.append(i + marker.count) }
+                if bytes[i] == marker.first, bytes[i..<i + marker.count].elementsEqual(marker) {
+                    rawEnds.append(i + marker.count)
+                    if rawEnds.count > 1024 { return }
+                }
+                if i % 65536 == 0 && Task.isCancelled { return }
                 i += 1
             }
         }
+        guard rawEnds.count <= 1024, !Task.isCancelled else { return [] }
         if let first = rawEnds.first, rawEnds.count > 1,
            data.prefix(first).range(of: Data("/Linearized".utf8)) != nil {
             rawEnds.removeFirst()
@@ -132,13 +170,13 @@ enum PDFHistory {
         return merged
     }
 
-    private static let indirectObjectRegex = try! NSRegularExpression(pattern: "(?:^|[\\r\\n\\s])\\d+\\s+\\d+\\s+obj\\b")
+    private static let indirectObjectRegex = try? NSRegularExpression(pattern: "(?:^|[\\r\\n\\s])\\d+\\s+\\d+\\s+obj\\b")
 
     /// True if a raw PDF byte slice declares at least one indirect object (`N G obj`).
     static func containsIndirectObject(_ slice: Data.SubSequence) -> Bool {
         guard let latin1 = String(data: Data(slice), encoding: .isoLatin1) else { return true }
         let ns = latin1 as NSString
-        return indirectObjectRegex.firstMatch(in: latin1, range: NSRange(location: 0, length: ns.length)) != nil
+        return indirectObjectRegex?.firstMatch(in: latin1, range: NSRange(location: 0, length: ns.length)) != nil
     }
 
     static func snapshot(_ document: PDFDocument) -> Snapshot {
@@ -148,7 +186,7 @@ enum PDFHistory {
             snapshot.properties[key] = text(value)
         }
         for index in 0..<document.pageCount {
-            guard let page = document.page(at: index) else { continue }
+            guard !Task.isCancelled, let page = document.page(at: index) else { break }
             let lines = (page.string ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
             snapshot.pages.append(Array(lines.filter { !$0.isEmpty }.prefix(maxLinesPerPage)))
             for annotation in page.annotations {

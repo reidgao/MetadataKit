@@ -196,6 +196,14 @@ public enum Explainer {
         _ question: String, after earlier: [Exchange], fileName: String, sections: [FieldSection], evidence: Evidence = Evidence(),
         engine: Engine = .appleIntelligence, locale: Locale, namer: @escaping Namer
     ) -> AsyncThrowingStream<Answer, Error> {
+        if asksAboutMentalState(question) {
+            return AsyncThrowingStream { continuation in
+                var result = Answer()
+                result.answerable = false
+                continuation.yield(result)
+                continuation.finish()
+            }
+        }
         let fields = FactSheet.rank(evidence.changes + evidence.details + FactSheet.prioritized(sections), for: question, namer: namer)
         let context = earlier.suffix(earlierExchanges).map { "Earlier question: \($0.question)\nEarlier answer: \($0.answer)" }
         let conversation = (context + ["Question: \(question)"]).joined(separator: "\n\n")
@@ -219,7 +227,7 @@ public enum Explainer {
                 chosen = partial.relevant ?? []
                 answers = partial.answers == true
             }
-            log.debug("relevant: \(chosen, privacy: .public), answers: \(answers)")
+            log.debug("selected \(chosen.count) facts")
             let relevant = chosen.compactMap { all.fact($0)?.field }
             guard answers, !relevant.isEmpty else {
                 var answer = Answer()
@@ -245,6 +253,16 @@ public enum Explainer {
                 yield(answer)
             }
         }
+    }
+
+    // Mood and intent cannot be inferred from dates, devices or names, even if a model cites them.
+    static func asksAboutMentalState(_ question: String) -> Bool {
+        let words = ["mood", "feelings", "intention", "motivation", "心情", "情绪", "情緒",
+                     "感受", "意图", "意圖", "気分", "気持ち", "動機", "기분", "감정", "동기", "stimmung", "gefühlt",
+                     "humeur", "ressentait", "état d’esprit", "estado de ánimo", "se sentía"]
+        let lower = question.lowercased()
+        return words.contains { lower.contains($0) }
+            || lower.range(of: #"\b(feel|feeling|felt|happy|sad|angry)\b"#, options: .regularExpression) != nil
     }
 
     // MARK: Engine
@@ -281,7 +299,7 @@ public enum Explainer {
                         return
                     } catch {
                         if Task.isCancelled { continuation.finish(); return }
-                        log.error("failed (budget \(budget), \(language.code, privacy: .public)): \(String(describing: error), privacy: .public)")
+                        log.error("failed (budget \(budget), \(language.code, privacy: .public)): \(String(describing: type(of: error)), privacy: .public)")
                         switch classify(error) {
                         case .tooLong where budget > smallestBudget:
                             budget /= 2
@@ -353,10 +371,10 @@ public enum Explainer {
             switch Grounding.evaluate(draft, against: sheet, language: language.code, bareValues: bareValues) {
             case .success(let claim):
                 if !reading.claims.contains(where: { $0.text == claim.text }) { reading.claims.append(claim) }
-            case .failure(let error):
+            case .failure:
                 reading.dropped += 1
                 if final {
-                    log.debug("dropped (\(String(describing: error.reason), privacy: .private)): \(text, privacy: .private) citing \(draft.sources, privacy: .public)")
+                    log.debug("Dropped an ungrounded statement")
                 }
             }
         }

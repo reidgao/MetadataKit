@@ -24,10 +24,32 @@ final class ExifToolProcess: @unchecked Sendable {
 
     private let script: URL
     private let queue = DispatchQueue(label: "MetadataKit.ExifToolProcess")
+    private let activeLock = NSLock()
+    // Protected by `activeLock` so task cancellation can immediately interrupt a slow read-only scan.
+    private var activeCommandID: UInt64 = 0
+    private var activeProcess: Process?
+    private var nextCommandID: UInt64 = 0
     // Touched only on `queue`.
     private var running: Running?
     private var sequence = 0
     private var idleShutdown: DispatchWorkItem?
+
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
 
     init(script: URL) {
         self.script = script
@@ -37,19 +59,94 @@ final class ExifToolProcess: @unchecked Sendable {
         if let running { Self.end(running) }
     }
 
-    func run(_ arguments: [String]) async throws -> Output {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async { continuation.resume(with: Result { try self.exchange(arguments) }) }
+    /// Runs one ExifTool command. When `cancellable` is `true` (used for read-only batch scans),
+    /// cancelling the enclosing Swift `Task` immediately terminates the child Perl process so switching
+    /// folders or clicking Pause/Stop frees the disk and worker pool within milliseconds.
+    /// Mutating write commands always pass `cancellable: false` so in-flight writes are never interrupted.
+    func run(_ arguments: [String], cancellable: Bool = false) async throws -> Output {
+        if !cancellable {
+            return try await withCheckedThrowingContinuation { continuation in
+                queue.async { continuation.resume(with: Result { try self.exchange(arguments) }) }
+            }
         }
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+
+        let flag = CancellationFlag()
+        let commandID = allocateCommandID()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if flag.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    continuation.resume(with: Result {
+                        try self.exchange(arguments, commandID: commandID, cancellationFlag: flag)
+                    })
+                }
+            }
+        } onCancel: {
+            flag.cancel()
+            self.interruptCommand(id: commandID)
+        }
+    }
+
+    private func allocateCommandID() -> UInt64 {
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        nextCommandID &+= 1
+        if nextCommandID == 0 { nextCommandID = 1 }
+        return nextCommandID
+    }
+
+    private func interruptCommand(id: UInt64) {
+        // Hold the lock until termination has been requested. The queue must not hand
+        // this process to the next (possibly mutating) command in the meantime.
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        guard activeCommandID == id, let proc = activeProcess else { return }
+        if proc.isRunning { proc.terminate() }
     }
 
     /// Sends one command and reads its answer. ExifTool marks the end of each stream itself: `-echo4`
     /// prints the exit status on standard error, then `-execute<id>` prints `{ready<id>}` on standard output.
-    private func exchange(_ arguments: [String]) throws -> Output {
+    private func exchange(
+        _ arguments: [String],
+        commandID: UInt64? = nil,
+        cancellationFlag: CancellationFlag? = nil
+    ) throws -> Output {
         idleShutdown?.cancel()
         defer { scheduleIdleShutdown() }
 
+        if cancellationFlag?.isCancelled == true {
+            throw CancellationError()
+        }
+
         let live = try liveProcess()
+        if let commandID {
+            activeLock.lock()
+            activeCommandID = commandID
+            activeProcess = live.process
+            activeLock.unlock()
+
+            // Re-check cancellation after publishing active handles so an `onCancel` that raced right before
+            // registration still aborts immediately without starting disk I/O.
+            if cancellationFlag?.isCancelled == true {
+                clearActiveCommand(id: commandID)
+                stop()
+                throw CancellationError()
+            }
+        }
+        defer {
+            if let commandID {
+                clearActiveCommand(id: commandID)
+            }
+        }
+
         sequence += 1
         let id = sequence
         let lines = arguments + ["-echo4", "{status\(id):${status}}", "-execute\(id)"]
@@ -57,6 +154,9 @@ final class ExifToolProcess: @unchecked Sendable {
             try live.input.write(contentsOf: Data(lines.map(Self.argumentLine).joined().utf8))
         } catch {
             stop()
+            if cancellationFlag?.isCancelled == true {
+                throw CancellationError()
+            }
             throw MetadataError.exiftool("ExifTool could not be reached: \(error.localizedDescription)")
         }
 
@@ -70,8 +170,14 @@ final class ExifToolProcess: @unchecked Sendable {
             errData = Self.read(live.errors) { Self.statusMark(in: $0, prefix: statusPrefix) != nil }
             group.leave()
         }
-        let outData = Self.read(live.output) { $0.suffix(ready.count) == ready }
+        let outData = Self.read(live.output) { $0.count >= ready.count && $0.suffix(ready.count) == ready }
         group.wait()
+
+        if let commandID { clearActiveCommand(id: commandID) }
+        if cancellationFlag?.isCancelled == true {
+            stop()
+            throw CancellationError()
+        }
 
         guard outData.suffix(ready.count) == ready, let mark = Self.statusMark(in: errData, prefix: statusPrefix) else {
             stop()
@@ -79,6 +185,15 @@ final class ExifToolProcess: @unchecked Sendable {
             throw MetadataError.exiftool(said.isEmpty ? "ExifTool stopped before finishing the command." : said)
         }
         return Output(out: Data(outData.dropLast(ready.count)), err: errData.subdata(in: 0..<mark.start), status: mark.status)
+    }
+
+    private func clearActiveCommand(id: UInt64) {
+        activeLock.lock()
+        if activeCommandID == id {
+            activeCommandID = 0
+            activeProcess = nil
+        }
+        activeLock.unlock()
     }
 
     private func liveProcess() throws -> Running {
@@ -130,12 +245,19 @@ final class ExifToolProcess: @unchecked Sendable {
     }
 
     /// Reads until `isComplete` accepts what has arrived, or the stream ends.
+    /// Uses direct POSIX `read` into a reusable 64 KB buffer to avoid per-chunk Objective-C allocations.
     private static func read(_ handle: FileHandle, until isComplete: (Data) -> Bool) -> Data {
+        let fd = handle.fileDescriptor
         var buffer = Data()
+        buffer.reserveCapacity(65_536)
+        var scratch = [UInt8](repeating: 0, count: 65_536)
         while !isComplete(buffer) {
-            let chunk = handle.availableData
-            if chunk.isEmpty { break }
-            buffer.append(chunk)
+            let n = Darwin.read(fd, &scratch, scratch.count)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+            buffer.append(scratch, count: n)
         }
         return buffer
     }

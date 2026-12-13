@@ -92,9 +92,9 @@ enum PDFMetadata {
     }
 
     private static func displayDate(_ s: String) -> String? {
-        let re = try! NSRegularExpression(pattern: "^D:(\\d{4})(\\d{2})?(\\d{2})?(\\d{2})?(\\d{2})?(\\d{2})?(Z|[+-]\\d{2}'?\\d{2}'?)?")
+        let re = try? NSRegularExpression(pattern: "^D:(\\d{4})(\\d{2})?(\\d{2})?(\\d{2})?(\\d{2})?(\\d{2})?(Z|[+-]\\d{2}'?\\d{2}'?)?")
         let ns = s as NSString
-        guard let m = re.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let m = re?.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) else { return nil }
         func part(_ k: Int, _ d: String) -> String { m.range(at: k).location == NSNotFound ? d : ns.substring(with: m.range(at: k)) }
         var out = "\(part(1, "0000"))-\(part(2, "01"))-\(part(3, "01")) \(part(4, "00")):\(part(5, "00")):\(part(6, "00"))"
         if m.range(at: 7).location != NSNotFound {
@@ -119,7 +119,7 @@ enum PDFMetadata {
         var appended: [(num: Int, gen: Int, body: [UInt8])] = []
         var trailerOverrides: [(key: String, value: [UInt8])] = []
         var nextNum = doc.size
-        var rewritten = Set<Int>()
+        var streamRemovals: [Int: Set<Int>] = [:]
 
         func fit(_ content: [UInt8], into region: Range<Int>) -> [UInt8]? {
             let old = bytes[region]
@@ -146,14 +146,20 @@ enum PDFMetadata {
             }
         }
 
-        /// Rewrites object stream `stream` with object `num` blanked, superseding the old stream.
-        func blankCompressed(_ num: Int, in stream: Int) throws {
-            guard !rewritten.contains(stream), let located = try doc.objectStreamEntry(num, in: stream),
-                  let dict = located.stream.value.dict else { return }
+        /// Rebuild each affected stream once, even when it holds both the Info dictionary
+        /// and indirect strings removed by the same edit. No other object offsets change.
+        func blankCompressed(_ numbers: Set<Int>, in stream: Int) throws {
+            guard let first = numbers.first, let located = try doc.objectStreamEntry(first, in: stream),
+                  let dict = located.stream.value.dict else { throw MetadataError.malformed(detail: "Invalid object stream") }
             var data = located.data
-            let filler = Array("<<>>".utf8)
-            guard located.range.count >= filler.count else { return }
-            data.replaceSubrange(located.range, with: filler + [UInt8](repeating: 0x20, count: located.range.count - filler.count))
+            for num in numbers {
+                guard let item = try doc.objectStreamEntry(num, in: stream), item.range.count >= 2 else {
+                    throw MetadataError.unsupportedStructure(detail: "Compressed value cannot be cleared")
+                }
+                let filler = Array((num == doc.trailer["Info"]?.ref?.num ? "<<>>" : "()").utf8)
+                guard item.range.count >= filler.count else { throw MetadataError.unsupportedStructure(detail: "Compressed object size") }
+                data.replaceSubrange(item.range, with: filler + [UInt8](repeating: 0x20, count: item.range.count - filler.count))
+            }
             let compressed = try Deflate.zlib(data)
             let dropped: Set<String> = ["Filter", "DecodeParms", "Length", "DL"]
             let items = dict.entries.filter { !dropped.contains($0.key) }.map { ($0.rawKey, $0.rawValue) } + [
@@ -162,7 +168,6 @@ enum PDFMetadata {
             ]
             appended.append((stream, located.stream.gen, PDFWriter.dictionary(items) + Array("\nstream\n".utf8) + compressed + Array("\nendstream".utf8)))
             blank(located.stream, with: "<<>>")
-            rewritten.insert(stream)
         }
 
         // Info dictionary
@@ -218,7 +223,7 @@ enum PDFMetadata {
                 blankHistory(obj.num, all: false)
             } else if let r = infoRef {
                 appended.append((r.num, r.gen, dict))
-                if case .compressed(let stream, _)? = doc.xref[r.num] { try blankCompressed(r.num, in: stream) }
+                if case .compressed(let stream, _)? = doc.xref[r.num] { streamRemovals[stream, default: []].insert(r.num) }
                 blankHistory(r.num, all: false)
             } else if !entries.isEmpty || spliceSource != nil {
                 appended.append((nextNum, 0, dict))
@@ -237,18 +242,26 @@ enum PDFMetadata {
                 blankHistory(old, all: true)
             }
 
-            // Indirect values the Info no longer uses, when nothing else can refer to them.
-            let stillUsed = Set(entries.compactMap { $0.value.ref?.num })
-            let hasObjectStreams = doc.xref.values.contains { if case .compressed = $0 { true } else { false } }
-            for num in Set(dropped) where !stillUsed.contains(num) && !hasObjectStreams {
-                guard case .offset(_, let gen)? = doc.xref[num], let o = try? doc.object(num), o.stream == nil else { continue }
-                var refs = 0, from = 0
-                let needle = Array("\(num) \(gen) R".utf8)
-                while let k = PDFFile.find(needle, in: bytes, from: from, limit: bytes.count) {
-                    if k == 0 || !(0x30...0x39).contains(bytes[k - 1]) { refs += 1 }
-                    from = k + 1
+            // Follow the live object graph (including compressed objects), not textual "N G R"
+            // matches. Retain shared strings still used in the document or another Info field.
+            if !dropped.isEmpty {
+                var roots: [Int] = []
+                for item in doc.trailer.entries where item.key != "Info" { PDFCompactor.collect(item.value, into: &roots) }
+                for entry in entries { PDFCompactor.collect(entry.value, into: &roots) }
+                let live = try PDFCompactor.reachable(from: roots, in: doc)
+                for num in Set(dropped).subtracting(live) where num != current {
+                    if case .compressed(let stream, _)? = doc.xref[num] {
+                        streamRemovals[stream, default: []].insert(num)
+                    } else if let object = try doc.object(num), object.stream == nil {
+                        guard let region = fit(Array("()".utf8), into: object.body) else {
+                            throw MetadataError.unsupportedStructure(detail: "Indirect value cannot be cleared")
+                        }
+                        out.replaceSubrange(object.body, with: region)
+                    }
                 }
-                if refs <= dropped.filter({ $0 == num }).count { blank(o, with: "()") }
+            }
+            for (stream, numbers) in streamRemovals.sorted(by: { $0.key < $1.key }) {
+                try blankCompressed(numbers, in: stream)
             }
         }
 
@@ -283,7 +296,7 @@ enum PDFMetadata {
         }
 
         if !appended.isEmpty {
-            appendUpdate(&out, doc: doc, objects: appended, trailerOverrides: trailerOverrides, size: max(nextNum, doc.size))
+            try appendUpdate(&out, doc: doc, objects: appended, trailerOverrides: trailerOverrides, size: max(nextNum, doc.size))
         }
         return out
     }
@@ -313,12 +326,13 @@ enum PDFMetadata {
 
     /// "2020-01-02 03:04:05+08:00" (or ExifTool's colon form) as a PDF date "D:20200102030405+08'00'".
     static func pdfDate(_ text: String) -> String? {
-        let re = try! NSRegularExpression(
+        let re = try? NSRegularExpression(
             pattern: "^\\s*(\\d{4})[-:](\\d{2})[-:](\\d{2})(?:[ T](\\d{2}):(\\d{2})(?::(\\d{2}))?(?:\\.\\d+)?)?\\s*(Z|[+-]\\d{2}:?\\d{2})?\\s*$")
         let ns = text as NSString
-        guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let m = re?.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
         func part(_ k: Int) -> String? { m.range(at: k).location == NSNotFound ? nil : ns.substring(with: m.range(at: k)) }
-        var out = "D:\(part(1)!)\(part(2)!)\(part(3)!)"
+        guard let year = part(1), let month = part(2), let day = part(3) else { return nil }
+        var out = "D:\(year)\(month)\(day)"
         if let h = part(4), let mi = part(5) { out += h + mi + (part(6) ?? "00") }
         if let tz = part(7) {
             if tz == "Z" {
@@ -372,7 +386,10 @@ enum PDFMetadata {
     private static func appendUpdate(
         _ out: inout [UInt8], doc: PDFFile, objects: [(num: Int, gen: Int, body: [UInt8])],
         trailerOverrides: [(key: String, value: [UInt8])], size: Int
-    ) {
+    ) throws {
+        guard Set(objects.map(\.num)).count == objects.count, !objects.contains(where: { $0.num == size }) else {
+            throw MetadataError.malformed(detail: "Ambiguous PDF object numbers")
+        }
         if let last = out.last, last != 10, last != 13 { out.append(10) }
         var placed: [(num: Int, gen: Int, offset: Int)] = []
         for o in objects.sorted(by: { $0.num < $1.num }) {
@@ -405,7 +422,8 @@ enum PDFMetadata {
             for g in groups(placed.map(\.num)) {
                 table += "\(g.start) \(g.count)\n"
                 for n in g.start..<(g.start + g.count) {
-                    table += String(format: "%010d %05d n \n", byNum[n]!.offset, byNum[n]!.gen)
+                    guard let row = byNum[n] else { throw MetadataError.malformed(detail: "Missing PDF offset") }
+                    table += String(format: "%010d %05d n \n", row.offset, row.gen)
                 }
             }
             out += Array(table.utf8) + Array("trailer\n".utf8)
@@ -417,13 +435,13 @@ enum PDFMetadata {
             let xrefNum = size
             let xrefOffset = out.count - doc.base
             let rows = placed + [(xrefNum, 0, xrefOffset)]
-            let width = rows.map(\.offset).max()! > 0xFFFF_FFFF ? 8 : 4
+            let width = (rows.map(\.offset).max() ?? 0) > 0xFFFF_FFFF ? 8 : 4
             var data: [UInt8] = []
             let byNum = Dictionary(uniqueKeysWithValues: rows.map { ($0.num, $0) })
             let grouped = groups(rows.map(\.num))
             for g in grouped {
                 for n in g.start..<(g.start + g.count) {
-                    let r = byNum[n]!
+                    guard let r = byNum[n] else { throw MetadataError.malformed(detail: "Missing PDF offset") }
                     data.append(1)
                     for k in stride(from: width - 1, through: 0, by: -1) { data.append(UInt8(truncatingIfNeeded: r.offset >> (8 * k))) }
                     data += [UInt8(truncatingIfNeeded: r.gen >> 8), UInt8(truncatingIfNeeded: r.gen)]

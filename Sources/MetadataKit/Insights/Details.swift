@@ -34,7 +34,7 @@ public struct Detail: Identifiable, Hashable, Sendable {
 /// Finds specific details in field values by fixed patterns, so they can be shown exactly as they are.
 public enum Details {
     public static func find(in sections: [FieldSection]) -> [Detail] {
-        let fields = sections.flatMap(\.fields).filter { !$0.value.isEmpty && $0.id.copy == 0 && $0.kind != .binary }
+        let fields = sections.flatMap(\.fields).filter { !$0.value.isEmpty && $0.kind != .binary }
         var details: [Detail] = []
         var seen = Set<String>()
         func add(_ kind: Detail.Kind, _ field: Field, _ match: String, _ reveals: String) {
@@ -122,23 +122,24 @@ public enum Details {
         return !onlyNumbers || text.hasPrefix("+") || phoneNamed(field)
     }
 
-    private static let email = try! NSRegularExpression(pattern: "[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}", options: .caseInsensitive)
+    private static let email = try? NSRegularExpression(pattern: "[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}", options: .caseInsensitive)
     /// Digit groups separated by spaces or hyphens, optionally with a "+country" and an "(area)"; never inside an
     /// identifier or a decimal number.
-    private static let phone = try! NSRegularExpression(
+    private static let phone = try? NSRegularExpression(
         pattern: "(?<![\\w.\\-/])(?:\\+\\d{1,3}[ \\-]?)?(?:\\(\\d{1,4}\\)[ \\-]?)?\\d{2,4}(?:[ \\-]\\d{2,4}){1,4}(?![\\w.\\-/])")
-    private static let web = try! NSRegularExpression(pattern: "(?:https?|ftp)://[^\\s\"'<>]+", options: .caseInsensitive)
+    private static let web = try? NSRegularExpression(pattern: "(?:https?|ftp)://[^\\s\"'<>]+", options: .caseInsensitive)
     private static let accountPaths = [
         "/Users/([^/\\s]+)/", "/home/([^/\\s]+)/", "[A-Za-z]:\\\\Users\\\\([^\\\\]+)\\\\", "[A-Za-z]:\\\\Documents and Settings\\\\([^\\\\]+)\\\\",
-    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
     private static let serverPaths = ["\\\\\\\\([A-Za-z0-9._-]+)\\\\", "(?:smb|afp|nfs)://([A-Za-z0-9._-]+)"]
-        .map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
-    private static let system = try! NSRegularExpression(
+        .compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    private static let system = try? NSRegularExpression(
         pattern: "(?:Mac OS X|macOS|OS X|iOS|iPadOS|Windows(?: NT)?|Android|Linux)(?: Version)? ?[0-9][0-9._]*(?: \\(Build [^)]+\\))?")
     /// Folders every computer has; they name no one.
     private static let sharedAccounts: Set<String> = ["shared", "public", "default", "all users", "guest", "administrator"]
 
-    private static func matches(_ regex: NSRegularExpression, in text: String) -> [(text: String, groups: [String])] {
+    private static func matches(_ regex: NSRegularExpression?, in text: String) -> [(text: String, groups: [String])] {
+        guard let regex else { return [] }
         let ns = text as NSString
         return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { m in
             let groups = (1..<max(m.numberOfRanges, 1)).compactMap { i in

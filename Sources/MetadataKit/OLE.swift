@@ -64,7 +64,8 @@ enum OLE {
         for stream in [summaryName, documentName] {
             guard let index = file.streamIndex(named: stream) else { continue }
             let set = try PropertySet(bytes: file.read(index))
-            for p in set.sections[0].properties where p.id != 0 && !(stream == documentName && p.id == 1) {
+            guard let section = set.sections.first else { throw MetadataError.malformed(detail: "Missing property section") }
+            for p in section.properties where p.id != 0 && !(stream == documentName && p.id == 1) {
                 let k = known.first { $0.stream == stream && $0.id == p.id }
                 let name = entryName(stream, p.id)
                 guard seen.insert(name).inserted else { continue }
@@ -115,9 +116,9 @@ enum OLE {
             guard let target else {
                 try load(documentName, for: name)
                 if let value {
-                    try sets[documentName]!.set.setCustom(name: name, value: value)
+                    try sets[documentName]?.set.setCustom(name: name, value: value)
                 } else {
-                    try sets[documentName]!.set.removeCustom(name: name)
+                    try sets[documentName]?.set.removeCustom(name: name)
                 }
                 continue
             }
@@ -125,7 +126,7 @@ enum OLE {
             if value == nil {
                 if sets[target.stream] == nil, file.streamIndex(named: target.stream) == nil { continue }
                 try load(target.stream, for: name)
-                sets[target.stream]!.set.remove(0, target.id)
+                sets[target.stream]?.set.remove(0, target.id)
                 continue
             }
             guard let text = value else { continue }
@@ -133,7 +134,7 @@ enum OLE {
             if target.kind == nil, sets[target.stream]?.set.property(0, target.id) == nil {
                 throw MetadataError.notEditable(field: name)
             }
-            try sets[target.stream]!.set.setValue(0, target.id, text, kind: target.kind, label: name)
+            try sets[target.stream]?.set.setValue(0, target.id, text, kind: target.kind, label: name)
         }
 
         for (_, entry) in sets {

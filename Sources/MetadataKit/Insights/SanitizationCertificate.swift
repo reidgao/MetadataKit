@@ -1,15 +1,12 @@
-import CoreGraphics
-import CoreText
 import CryptoKit
 import Foundation
 
-/// Verifiable before/after audit record proving what sensitive metadata and document history
-/// were detected, removed, and confirmed absent upon read-back verification.
+/// A record of the checks performed locally. Neither the metadata values nor the file path
+/// belong in a report that can travel with the cleaned document.
 public struct SanitizationCertificate: Codable, Equatable, Sendable {
     public struct FindingSummary: Codable, Equatable, Sendable {
         public let category: String
         public let count: Int
-        public let sampleValues: [String]
     }
 
     public let certificateID: String
@@ -23,231 +20,142 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
     public let afterFindings: [FindingSummary]
     public let beforeRevisionCount: Int
     public let afterRevisionCount: Int
+    public let beforeChangeCount: Int
+    public let afterChangeCount: Int
     public let beforeFakeRedactionCount: Int
     public let afterFakeRedactionCount: Int
     public let removedFieldCount: Int
     public let historyScrubbed: Bool
     public let verifiedClean: Bool
 
-    public init(
-        fileName: String,
-        beforeSHA256: String,
-        afterSHA256: String,
-        beforeByteCount: Int,
-        afterByteCount: Int,
-        beforeFindings: [FindingSummary],
-        afterFindings: [FindingSummary],
-        beforeRevisionCount: Int,
-        afterRevisionCount: Int,
-        beforeFakeRedactionCount: Int,
-        afterFakeRedactionCount: Int,
-        removedFieldCount: Int,
-        historyScrubbed: Bool
-    ) {
-        self.certificateID = UUID().uuidString
-        self.generatedAt = ISO8601DateFormatter().string(from: Date())
-        self.fileName = fileName
-        self.beforeSHA256 = beforeSHA256
-        self.afterSHA256 = afterSHA256
-        self.beforeByteCount = beforeByteCount
-        self.afterByteCount = afterByteCount
-        self.beforeFindings = beforeFindings
-        self.afterFindings = afterFindings
-        self.beforeRevisionCount = beforeRevisionCount
-        self.afterRevisionCount = afterRevisionCount
-        self.beforeFakeRedactionCount = beforeFakeRedactionCount
-        self.afterFakeRedactionCount = afterFakeRedactionCount
-        self.removedFieldCount = removedFieldCount
-        self.historyScrubbed = historyScrubbed
-        self.verifiedClean = afterFindings.isEmpty && afterRevisionCount <= 1 && afterFakeRedactionCount == 0
+    /// Raw evidence is kept only for the duration of inspection, never encoded.
+    public struct Inspection: Sendable {
+        public let sections: [FieldSection]
+        public let findings: [Finding]
+        public let details: [Detail]
+        public let history: ChangeHistory?
+        public let fakeRedactions: [FakeRedactionFinding]
+        fileprivate let stamp: Stamp
+
+        public var hasRisks: Bool {
+            !findings.isEmpty || !details.isEmpty || history?.hasRecordedChanges == true || !fakeRedactions.isEmpty
+        }
+
+        public static func read(_ url: URL, exiftool: ExifTool) async throws -> Self {
+            let stamp = try Stamp(url)
+            let sections = try await MetadataFile.load(url, exiftool: exiftool, strict: true)
+            let ext = url.pathExtension.lowercased()
+            let history = ChangeHistory.read(url)
+            if ["pdf", "docx", "docm", "dotx", "dotm"].contains(ext), history == nil {
+                throw MetadataError.unreadable(detail: "Could not inspect document history")
+            }
+            let redactions = ext == "pdf" ? try FakeRedactionDetector.inspect(in: url) : []
+            let result = Self(sections: sections, findings: Findings.analyze(sections),
+                              details: Details.find(in: sections), history: history,
+                              fakeRedactions: redactions, stamp: stamp)
+            try result.checkUnchanged(url)
+            return result
+        }
+
+        public func checkUnchanged(_ url: URL) throws {
+            guard try stamp == Stamp(url) else { throw CocoaError(.fileReadUnknown) }
+        }
+
+        fileprivate var populatedFields: Set<FieldID> {
+            Set(sections.filter { $0.title != PhotoPeople.sidecarSectionTitle }.flatMap(\.fields).filter {
+                !$0.value.isEmpty && $0.id.group != FileAttributes.systemGroup && $0.id.group != "Composite"
+            }.map(\.id))
+        }
+
+        public func removedFieldCount(since previous: Self) -> Int {
+            previous.populatedFields.subtracting(populatedFields).count
+        }
+
+        public func audit(of url: URL) throws -> Audit {
+            let digest = try sha256Hex(of: url)
+            try checkUnchanged(url)
+            var counts = findings.map { FindingSummary(category: $0.kind.rawValue, count: $0.fields.count) }
+            for kind in Detail.Kind.allCases {
+                let count = details.lazy.filter { $0.kind == kind }.count
+                if count > 0 { counts.append(FindingSummary(category: "detail." + kind.rawValue, count: count)) }
+            }
+            return Audit(sha256: digest.hash, byteCount: digest.size, findings: counts,
+                         revisionCount: history?.revisions ?? 0, recordedChangeCount: history?.recordedChangeCount ?? 0,
+                         fakeRedactionCount: fakeRedactions.count, fields: populatedFields)
+        }
     }
 
-    /// What a file gives away at one moment. A certificate compares an audit taken before cleaning with
-    /// one taken after.
+    fileprivate struct Stamp: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let seconds: Int
+        let nanos: Int
+
+        init(_ url: URL) throws {
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            (device, inode, size) = (info.st_dev, info.st_ino, info.st_size)
+            (seconds, nanos) = (info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec)
+        }
+    }
+
     public struct Audit: Equatable, Sendable {
         public let sha256: String
         public let byteCount: Int
         public let findings: [FindingSummary]
         public let revisionCount: Int
+        public let recordedChangeCount: Int
         public let fakeRedactionCount: Int
+        let fields: Set<FieldID>
 
-        /// Hashes the file at `url` and records what has already been found in it.
-        public init(of url: URL, findings: [Finding], revisionCount: Int, fakeRedactionCount: Int) throws {
-            let digest = try SanitizationCertificate.sha256Hex(of: url)
-            sha256 = digest.hash
-            byteCount = digest.size
-            self.findings = SanitizationCertificate.summarize(findings)
-            self.revisionCount = max(1, revisionCount)
-            self.fakeRedactionCount = fakeRedactionCount
-        }
+        var hasHistory: Bool { revisionCount > 1 || recordedChangeCount > 0 }
+        public var hasRisks: Bool { !findings.isEmpty || hasHistory || fakeRedactionCount > 0 }
 
-        /// Audits the file at `url` from scratch: its metadata, recorded history and fake redactions.
         public static func read(_ url: URL, exiftool: ExifTool) async throws -> Audit {
-            let sections = try await MetadataFile.load(url, exiftool: exiftool)
-            return try Audit(
-                of: url,
-                findings: Findings.analyze(sections),
-                revisionCount: ChangeHistory.read(url)?.revisions ?? 1,
-                fakeRedactionCount: FakeRedactionDetector.detect(in: url).count)
+            try await Inspection.read(url, exiftool: exiftool).audit(of: url)
         }
     }
 
-    public init(fileName: String, before: Audit, after: Audit, removedFieldCount: Int, historyScrubbed: Bool) {
-        self.init(
-            fileName: fileName,
-            beforeSHA256: before.sha256,
-            afterSHA256: after.sha256,
-            beforeByteCount: before.byteCount,
-            afterByteCount: after.byteCount,
-            beforeFindings: before.findings,
-            afterFindings: after.findings,
-            beforeRevisionCount: before.revisionCount,
-            afterRevisionCount: after.revisionCount,
-            beforeFakeRedactionCount: before.fakeRedactionCount,
-            afterFakeRedactionCount: after.fakeRedactionCount,
-            removedFieldCount: removedFieldCount,
-            historyScrubbed: historyScrubbed)
+    public init(fileName: String, before: Audit, after: Audit) {
+        certificateID = UUID().uuidString
+        generatedAt = ISO8601DateFormatter().string(from: Date())
+        self.fileName = (fileName as NSString).lastPathComponent
+        beforeSHA256 = before.sha256
+        afterSHA256 = after.sha256
+        beforeByteCount = before.byteCount
+        afterByteCount = after.byteCount
+        beforeFindings = before.findings
+        afterFindings = after.findings
+        beforeRevisionCount = before.revisionCount
+        afterRevisionCount = after.revisionCount
+        beforeChangeCount = before.recordedChangeCount
+        afterChangeCount = after.recordedChangeCount
+        beforeFakeRedactionCount = before.fakeRedactionCount
+        afterFakeRedactionCount = after.fakeRedactionCount
+        removedFieldCount = before.fields.subtracting(after.fields).count
+        historyScrubbed = before.hasHistory && !after.hasHistory
+        verifiedClean = !after.hasRisks
     }
 
     public static func sha256Hex(of url: URL) throws -> (hash: String, size: Int) {
-        let data = try Data(contentsOf: url)
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return (digest, data.count)
-    }
-
-    public static func summarize(_ findings: [Finding]) -> [FindingSummary] {
-        findings.map {
-            FindingSummary(category: $0.kind.rawValue, count: $0.fields.count, sampleValues: $0.values)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        var count = 0
+        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: data)
+            count += data.count
         }
+        return (hash.finalize().map { String(format: "%02x", $0) }.joined(), count)
     }
 
     public func encodeJSON() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return try encoder.encode(self) + Data("\n".utf8)
-    }
-
-    /// Renders a clean, vector PDF sanitization compliance certificate using CoreGraphics + CoreText
-    /// (thread-safe, headless-safe, and selectable text for legal/compliance archiving).
-    public func renderPDF() -> Data {
-        let pageRect = CGRect(x: 0, y: 0, width: 612, height: 792)
-        let out = NSMutableData()
-        guard let consumer = CGDataConsumer(data: out as CFMutableData) else { return Data() }
-        var mediaBox = pageRect
-        guard let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else { return Data() }
-
-        ctx.beginPDFPage(nil)
-
-        let cs = CGColorSpaceCreateDeviceRGB()
-        func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> CGColor {
-            CGColor(colorSpace: cs, components: [r, g, b, a])!
-        }
-
-        let inkPrimary = rgba(0.08, 0.12, 0.22)
-        let inkSecondary = rgba(0.38, 0.44, 0.54)
-        let inkBlue = rgba(0.14, 0.39, 0.86)
-        let inkBody = rgba(0.12, 0.14, 0.18)
-        let statusColor = verifiedClean ? rgba(0.10, 0.55, 0.30) : rgba(0.78, 0.42, 0.05)
-
-        let fontTitle = CTFontCreateWithName("Helvetica-Bold" as CFString, 21, nil)
-        let fontH2 = CTFontCreateWithName("Helvetica-Bold" as CFString, 12, nil)
-        let fontSemi = CTFontCreateWithName("Helvetica-Bold" as CFString, 10, nil)
-        let fontBody = CTFontCreateWithName("Helvetica" as CFString, 10, nil)
-        let fontSub = CTFontCreateWithName("Helvetica" as CFString, 9.5, nil)
-        let fontMono = CTFontCreateWithName("Courier" as CFString, 8.8, nil)
-
-        func drawLine(_ text: String, x: CGFloat, topY: CGFloat, font: CTFont, color: CGColor) {
-            let attrs: [CFString: Any] = [
-                kCTFontAttributeName: font,
-                kCTForegroundColorAttributeName: color,
-            ]
-            let attrStr = CFAttributedStringCreate(nil, text as CFString, attrs as CFDictionary)!
-            let line = CTLineCreateWithAttributedString(attrStr)
-            ctx.textPosition = CGPoint(x: x, y: pageRect.height - topY)
-            CTLineDraw(line, ctx)
-        }
-
-        func fillRoundedRect(x: CGFloat, topY: CGFloat, width: CGFloat, height: CGFloat, radius: CGFloat, color: CGColor) {
-            let rect = CGRect(x: x, y: pageRect.height - topY - height, width: width, height: height)
-            let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-            ctx.saveGState()
-            ctx.setFillColor(color)
-            ctx.addPath(path)
-            ctx.fillPath()
-            ctx.restoreGState()
-        }
-
-        // Top blueprint accent bar
-        fillRoundedRect(x: 44, topY: 42, width: 524, height: 4, radius: 2, color: inkBlue)
-
-        var y: CGFloat = 78
-        drawLine("File Sanitization Certificate", x: 44, topY: y, font: fontTitle, color: inkPrimary)
-        y += 20
-        drawLine("Certificate ID: \(certificateID)  |  Generated: \(generatedAt)", x: 44, topY: y, font: fontSub, color: inkSecondary)
-        y += 18
-
-        // Verdict pill
-        fillRoundedRect(x: 44, topY: y, width: 524, height: 32, radius: 7, color: statusColor.copy(alpha: 0.12)!)
-        let verdictText = verifiedClean
-            ? "VERIFIED CLEAN — Read-back inspection confirmed zero remaining privacy findings or embedded revisions."
-            : "PARTIALLY SANITIZED — \(afterFindings.count) read-only or retained category(ies) remain after verification."
-        drawLine(verdictText, x: 56, topY: y + 20, font: fontSemi, color: statusColor)
-        y += 56
-
-        // Section 1
-        drawLine("1. File Integrity & Cryptographic Digests", x: 44, topY: y, font: fontH2, color: inkBlue)
-        y += 22
-        let rows: [(String, String, CTFont)] = [
-            ("File Name", fileName, fontBody),
-            ("Size (Before -> After)", "\(beforeByteCount.formatted()) bytes -> \(afterByteCount.formatted()) bytes", fontBody),
-            ("SHA-256 (Before)", beforeSHA256, fontMono),
-            ("SHA-256 (After)", afterSHA256, fontMono),
-            ("Fields Removed", "\(removedFieldCount)   |   History Scrubbed: \(historyScrubbed ? "Yes" : "No")", fontBody),
-            ("Revisions / Fake Redactions", "\(beforeRevisionCount) -> \(afterRevisionCount) revisions   |   \(beforeFakeRedactionCount) -> \(afterFakeRedactionCount) fake redactions", fontBody),
-        ]
-        for (label, val, font) in rows {
-            drawLine(label, x: 44, topY: y, font: fontSub, color: inkSecondary)
-            drawLine(val, x: 185, topY: y, font: font, color: inkBody)
-            y += 19
-        }
-
-        // Section 2
-        y += 16
-        drawLine("2. Detected Before Sanitization", x: 44, topY: y, font: fontH2, color: inkBlue)
-        y += 20
-        if beforeFindings.isEmpty {
-            drawLine("No privacy findings detected before sanitization.", x: 44, topY: y, font: fontSub, color: inkSecondary)
-            y += 18
-        } else {
-            for f in beforeFindings.prefix(10) {
-                let sample = f.sampleValues.prefix(2).joined(separator: ", ")
-                let line = "- \(f.category.uppercased()) (\(f.count) field(s)): \(sample)"
-                drawLine(String(line.prefix(96)), x: 50, topY: y, font: fontBody, color: inkBody)
-                y += 17
-            }
-        }
-
-        // Section 3
-        y += 16
-        drawLine("3. Post-Clean Read-Back Verification", x: 44, topY: y, font: fontH2, color: inkBlue)
-        y += 20
-        if afterFindings.isEmpty {
-            drawLine("- Confirmed 0 sensitive metadata categories remaining after independent read-back.", x: 50, topY: y, font: fontBody, color: inkBody)
-            y += 18
-        } else {
-            for f in afterFindings.prefix(8) {
-                let line = "- Retained \(f.category.uppercased()) (\(f.count) field(s))"
-                drawLine(line, x: 50, topY: y, font: fontBody, color: inkBody)
-                y += 17
-            }
-        }
-
-        // Footer divider & caption
-        fillRoundedRect(x: 44, topY: 736, width: 524, height: 0.75, radius: 0, color: rgba(0.84, 0.86, 0.90))
-        drawLine("Generated locally on-device. No file contents were uploaded during inspection or sanitization.", x: 44, topY: 754, font: fontSub, color: inkSecondary)
-
-        ctx.endPDFPage()
-        ctx.closePDF()
-        return out as Data
     }
 }

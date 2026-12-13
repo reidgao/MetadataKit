@@ -363,38 +363,42 @@ enum Deflate {
 
 enum Inflate {
     /// Decodes zlib-wrapped DEFLATE data (FlateDecode), ignoring anything after the end of the stream.
-    static func zlib(_ data: [UInt8]) throws -> [UInt8] {
-        guard data.count >= 2, data[0] & 0x0F == 8, data[1] & 0x20 == 0 else {
+    static func zlib(_ data: [UInt8], limit: Int = 64 << 20) throws -> [UInt8] {
+        guard data.count >= 2, let first = data.first, first & 0x0F == 8, data[1] & 0x20 == 0 else {
             throw MetadataError.unsupportedCompression(detail: "PDF compression")
         }
-        return try raw(Array(data.dropFirst(2)))
+        return try raw(Array(data.dropFirst(2)), limit: limit)
     }
 
-    static func raw(_ src: [UInt8]) throws -> [UInt8] {
-        var stream = compression_stream(
-            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!, dst_size: 0,
-            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
-        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
-            throw MetadataError.malformed(detail: "Cannot decompress PDF stream")
-        }
-        defer { compression_stream_destroy(&stream) }
-        var out: [UInt8] = []
-        let chunk = 1 << 16
-        var buffer = [UInt8](repeating: 0, count: chunk)
+    /// The limit applies to actual output, not just sizes declared by a container.
+    static func raw(_ src: [UInt8], limit: Int = 64 << 20) throws -> [UInt8] {
+        var buffer = [UInt8](repeating: 0, count: 1 << 16)
         return try src.withUnsafeBufferPointer { input in
-            stream.src_ptr = input.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
-            stream.src_size = input.count
-            while true {
-                let status = buffer.withUnsafeMutableBufferPointer { b -> compression_status in
-                    stream.dst_ptr = b.baseAddress!
-                    stream.dst_size = chunk
-                    return compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+            try buffer.withUnsafeMutableBufferPointer { chunk in
+                guard let source = input.baseAddress, let target = chunk.baseAddress, !input.isEmpty else {
+                    throw MetadataError.malformed(detail: "Missing compressed data")
                 }
-                out += buffer[0..<(chunk - stream.dst_size)]
-                switch status {
-                case COMPRESSION_STATUS_END: return out
-                case COMPRESSION_STATUS_OK: if stream.src_size == 0 && stream.dst_size == chunk { return out }
-                default: throw MetadataError.malformed(detail: "Cannot decompress PDF stream")
+                var stream = compression_stream(dst_ptr: target, dst_size: 0, src_ptr: source, src_size: 0, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                    throw MetadataError.malformed(detail: "Cannot create decoder")
+                }
+                defer { compression_stream_destroy(&stream) }
+                stream.src_ptr = source
+                stream.src_size = input.count
+                var out: [UInt8] = []
+                while true {
+                    try Task.checkCancellation()
+                    let before = stream.src_size
+                    stream.dst_ptr = target
+                    stream.dst_size = chunk.count
+                    let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    let produced = chunk.count - stream.dst_size
+                    guard produced <= limit - out.count else { throw MetadataError.tooLarge(detail: "DEFLATE output") }
+                    out.append(contentsOf: chunk.prefix(produced))
+                    if status == COMPRESSION_STATUS_END { return out }
+                    guard status == COMPRESSION_STATUS_OK, produced > 0 || stream.src_size < before else {
+                        throw MetadataError.malformed(detail: "Incomplete compressed data")
+                    }
                 }
             }
         }

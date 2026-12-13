@@ -50,7 +50,6 @@ public enum BatchPlanner {
         mode: BatchRemoveMode
     ) -> BatchFilePlan {
         var deletions: Set<FieldID> = []
-        var removalFieldCount = 0
         var wantsHistoryRemoval = false
 
         switch mode {
@@ -58,15 +57,12 @@ public enum BatchPlanner {
             wantsHistoryRemoval = removeHistory
             for section in sections {
                 if section.isGroupDeletable {
-                    let count = section.fields.filter { !$0.value.isEmpty || $0.isDeletable }.count
-                    if count > 0 {
+                    if section.fields.contains(where: { !$0.value.isEmpty || $0.isDeletable }) {
                         deletions.insert(FieldID(group: section.title, name: "all"))
-                        removalFieldCount += count
                     }
                 } else {
                     for field in section.fields where field.isDeletable && !field.value.isEmpty {
                         deletions.insert(field.id)
-                        removalFieldCount += 1
                     }
                 }
             }
@@ -87,19 +83,14 @@ public enum BatchPlanner {
                 deletions.insert(FieldID(group: "GPS", name: "all"))
                 let gpsIDs = Set(gpsSection.fields.map(\.id))
                 matchedIDs.subtract(gpsIDs)
-                removalFieldCount += gpsSection.fields.filter { !$0.value.isEmpty }.count
             }
-            for id in matchedIDs {
-                deletions.insert(id)
-                removalFieldCount += 1
-            }
+            deletions.formUnion(matchedIDs)
 
         case .specificFields(let tagNames, let removeHistory):
             wantsHistoryRemoval = removeHistory
             for section in sections {
                 for field in section.fields where field.isDeletable && !field.value.isEmpty && tagNames.contains(field.id.name) {
                     deletions.insert(field.id)
-                    removalFieldCount += 1
                 }
             }
         }
@@ -107,14 +98,14 @@ public enum BatchPlanner {
         let canCleanHistory = wantsHistoryRemoval
             && HistoryCleaner.supports(url)
             && HistoryCleaner.obstacle(url) == nil
-            && (history?.changes.isEmpty == false || (history?.revisions ?? 0) > 1)
+            && history?.hasRecordedChanges == true
 
         let changes = Changes(deletions: deletions, removeHistory: canCleanHistory)
         return BatchFilePlan(
             url: url,
             changes: changes,
             editCount: 0,
-            removalCount: removalFieldCount,
+            removalCount: removalCount(deletions, fields: sections.flatMap(\.fields)),
             additionCount: 0,
             removesHistory: canCleanHistory
         )
@@ -128,12 +119,23 @@ public enum BatchPlanner {
         template: MetadataTemplate,
         conflictOverride: TemplateConflictPolicy? = nil
     ) -> BatchFilePlan {
+        planTemplate(url: url, sections: sections, history: history, template: template,
+                     conflictOverride: conflictOverride, preset: nil)
+    }
+
+    static func planTemplate(
+        url: URL,
+        sections: [FieldSection],
+        history: ChangeHistory?,
+        template: MetadataTemplate,
+        conflictOverride: TemplateConflictPolicy?,
+        preset: BatchFilePlan?
+    ) -> BatchFilePlan {
         let ext = url.pathExtension.lowercased()
         let policy = conflictOverride ?? template.conflictPolicy
         var edits: [FieldID: String] = [:]
-        var deletions: Set<FieldID> = []
+        var deletions = preset?.changes.deletions ?? []
         var additions: [NewField] = []
-        var removalCount = 0
 
         // 1. Strip requested privacy categories first.
         if !template.stripCategories.isEmpty {
@@ -144,61 +146,75 @@ public enum BatchPlanner {
                 mode: .categories(template.stripCategories, removeHistory: false)
             )
             deletions.formUnion(stripPlan.changes.deletions)
-            removalCount += stripPlan.removalCount
         }
 
         // 2. Apply explicit field rules (set / remove). Note: explicit sets win over category strips.
         let allFields = sections.flatMap(\.fields)
-        var addedTagKeys: Set<String> = []
 
         for rule in template.rules {
             switch rule.action {
             case .remove:
-                let targets = matchingFields(for: rule.target, in: allFields, ext: ext).filter { $0.isDeletable && !$0.value.isEmpty }
-                for field in targets {
+                let addition = additionTagName(for: rule.target, ext: ext, sections: sections)
+                additions.removeAll { $0.name == addition }
+                for field in matchingFields(for: rule.target, in: allFields, ext: ext) {
                     edits.removeValue(forKey: field.id)
-                    if deletions.insert(field.id).inserted {
-                        removalCount += 1
-                    }
+                    if field.isDeletable && !field.value.isEmpty { deletions.insert(field.id) }
                 }
 
             case .set(let rawValue):
                 let newValue = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !newValue.isEmpty else { continue }
-                let existing = matchingFields(for: rule.target, in: allFields, ext: ext).filter(\.isEditable)
+                let existing = matchingFields(for: rule.target, in: allFields, ext: ext)
 
                 if !existing.isEmpty {
-                    for field in existing {
+                    for field in existing where field.isEditable {
                         let current = field.value.trimmingCharacters(in: .whitespacesAndNewlines)
                         if policy == .fillEmptyOnly && !current.isEmpty { continue }
-                        if current == newValue && !deletions.contains(field.id) { continue }
-                        deletions.remove(field.id)
-                        edits[field.id] = newValue
+                        preserve(field.id, in: &deletions, fields: allFields)
+                        edits[field.id] = current == newValue ? nil : newValue
                     }
                 } else if let additionTag = additionTagName(for: rule.target, ext: ext, sections: sections) {
-                    // Only add if writable for this file format and not already queued.
-                    if !addedTagKeys.contains(additionTag) && canAddTag(additionTag, ext: ext, sections: sections) {
-                        addedTagKeys.insert(additionTag)
+                    guard canAddTag(additionTag, ext: ext, sections: sections) else { continue }
+                    if let index = additions.firstIndex(where: { $0.name == additionTag }) {
+                        if policy == .overwrite { additions[index].value = newValue }
+                    } else {
                         additions.append(NewField(name: additionTag, value: newValue))
                     }
                 }
             }
         }
 
-        let canCleanHistory = template.removeHistory
+        let canCleanHistory = (template.removeHistory || preset?.removesHistory == true)
             && HistoryCleaner.supports(url)
             && HistoryCleaner.obstacle(url) == nil
-            && (history?.changes.isEmpty == false || (history?.revisions ?? 0) > 1)
+            && history?.hasRecordedChanges == true
 
         let changes = Changes(edits: edits, deletions: deletions, additions: additions, removeHistory: canCleanHistory)
         return BatchFilePlan(
             url: url,
             changes: changes,
             editCount: edits.count,
-            removalCount: removalCount,
+            removalCount: removalCount(deletions, fields: allFields),
             additionCount: additions.count,
             removesHistory: canCleanHistory
         )
+    }
+
+    /// Replace a group wipe with the actual remaining field deletions when an explicit edit wins.
+    static func preserve(_ id: FieldID, in deletions: inout Set<FieldID>, fields: [Field]) {
+        if deletions.remove(FieldID(group: id.group, name: "all")) != nil {
+            for field in fields where field.id.group == id.group && field.isDeletable && !field.value.isEmpty {
+                deletions.insert(field.id)
+            }
+        }
+        deletions.remove(id)
+    }
+
+    static func removalCount(_ deletions: Set<FieldID>, fields: [Field]) -> Int {
+        fields.filter { field in
+            !field.value.isEmpty && (deletions.contains(field.id)
+                || deletions.contains(FieldID(group: field.id.group, name: "all")))
+        }.count
     }
 
     private static func matchingFields(for target: TemplateFieldTarget, in fields: [Field], ext: String) -> [Field] {
@@ -207,8 +223,7 @@ public enum BatchPlanner {
             return fields.filter { semantic.matches($0.id, pathExtension: ext) }
         case .tag(let group, let name):
             if let group, !group.isEmpty {
-                let exact = fields.filter { $0.id.group == group && $0.id.name == name }
-                if !exact.isEmpty { return exact }
+                return fields.filter { $0.id.group == group && $0.id.name == name }
             }
             return fields.filter { $0.id.name == name }
         }
@@ -231,11 +246,13 @@ public enum BatchPlanner {
     private static func canAddTag(_ tag: String, ext: String, sections: [FieldSection]) -> Bool {
         // Signed/locked PDFs have zero editable PDF/XMP fields; never attempt to append tags to them.
         if ext == "pdf" {
-            let hasAnyWritable = sections.flatMap(\.fields).contains { $0.isEditable }
+            let hasAnyWritable = sections.flatMap(\.fields).contains {
+                ($0.id.group == "PDF" || $0.id.group.hasPrefix("XMP")) && $0.isEditable
+            }
             guard hasAnyWritable else { return false }
             let parts = tag.split(separator: ":", maxSplits: 1).map(String.init)
-            if parts.count == 2 {
-                return parts[0] == "PDF" || parts[0].hasPrefix("XMP")
+            if parts.count == 2, let group = parts.first {
+                return group == "PDF" || group.hasPrefix("XMP")
             }
             return true
         }

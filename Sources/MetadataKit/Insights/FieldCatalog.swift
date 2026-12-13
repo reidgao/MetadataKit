@@ -15,11 +15,14 @@ public enum FieldCatalog {
         "SerialNumber", "BodySerialNumber", "LensSerialNumber", "InternalSerialNumber", "OwnerName", "CameraOwnerName",
         "UserComment", "GPSLatitude", "GPSLongitude", "GPSAltitude", "GPSPosition", "GPSDateStamp", "GPSImgDirection",
         "ImageSize", "ImageWidth", "ImageHeight", "Megapixels", "HostComputer",
-        // XMP / IPTC
+        // XMP / IPTC / People & Face Regions
         "Rights", "CreatorTool", "MetadataDate", "Rating", "Label", "City", "State", "Country", "Headline", "Credit",
         "Source", "DateCreated", "WebStatement", "UsageTerms", "Location", "ObjectName", "Caption-Abstract",
         "By-line", "By-lineTitle", "CopyrightNotice", "Province-State", "Country-PrimaryLocationName",
         "Writer-Editor", "SpecialInstructions", "CaptionWriter", "AuthorsPosition",
+        "PersonInImage", "PersonInImageName", "PersonInImageDescription",
+        "RegionName", "RegionType", "RegionPersonDisplayName", "ImageRegionName",
+        "People", "Personality", "HierarchicalSubject", "TagsList",
         // Audio and video
         "Album", "AlbumArtist", "Genre", "Year", "Track", "Composer", "Comment", "Duration", "Encoder",
         "GPSCoordinates", "ContentCreateDate", "LocationInformation", "Picture", "CoverArt",
@@ -27,8 +30,8 @@ public enum FieldCatalog {
         "FileType", "FileSize", "FileCreateDate", "FileModifyDate", "Thumbnail", "ThumbnailImage", "PreviewImage",
     ]
 
-    /// Groups whose fields are all common: user-defined properties and the few macOS attributes.
-    private static let commonGroups: Set<String> = ["Custom", "XAttr"]
+    /// Groups whose fields are all common: user-defined properties, companion sidecars, and macOS attributes.
+    private static let commonGroups: Set<String> = ["Custom", "XAttr", PhotoPeople.sidecarSectionTitle]
 
     /// Groups that never hold anything most people need (camera internals, colour profiles…).
     private static let detailGroups: [String] = ["ICC", "MPF", "MPImage", "Adobe", "JFIF", "Photoshop", "APP", "Ducky"]

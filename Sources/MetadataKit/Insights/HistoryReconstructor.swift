@@ -112,7 +112,7 @@ public enum HistoryReconstructor {
     /// Returns an empty array when the file has no earlier versions or tracked edits.
     public static func versions(in url: URL) -> [HistoricalVersion] {
         let ext = url.pathExtension.lowercased()
-        if ext == "pdf" { return pdfVersions(in: url) }
+        if ext == "pdf" { return PDFHistory.inspect(url).versions }
         if wordExtensions.contains(ext) { return wordVersions(in: url) }
         return []
     }
@@ -349,68 +349,11 @@ public enum HistoryReconstructor {
         )
     }
 
-    // MARK: - PDF Versions
-
-    private static func pdfVersions(in url: URL) -> [HistoricalVersion] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        let ends = PDFHistory.revisionEnds(in: data)
-        var valid: [(end: Int, doc: PDFDocument, snapshot: PDFHistory.Snapshot)] = []
-        var prevEnd = 0
-        for end in ends {
-            if let doc = PDFDocument(data: data.prefix(end)) {
-                let snap = PDFHistory.snapshot(doc)
-                if let last = valid.last {
-                    let delta = data[prevEnd..<end]
-                    let diffCount = PDFHistory.compare(last.snapshot, snap, revision: nil, startingAt: 0).count
-                    // Collapse empty no-op trailers (no new objects and zero content/metadata differences).
-                    if diffCount == 0 && !PDFHistory.containsIndirectObject(delta) {
-                        valid[valid.count - 1] = (end, doc, snap)
-                        prevEnd = end
-                        continue
-                    }
-                }
-                valid.append((end, doc, snap))
-            }
-            prevEnd = end
-        }
-        guard valid.count > 1 else { return [] }
-
-        var result: [HistoricalVersion] = []
-        for (i, item) in valid.enumerated() {
-            let attrs = item.doc.documentAttributes ?? [:]
-            let modDate = attrs[PDFDocumentAttribute.modificationDateAttribute] as? Date
-            let createDate = attrs[PDFDocumentAttribute.creationDateAttribute] as? Date
-            let author = (attrs[PDFDocumentAttribute.authorAttribute] as? String)?.nonEmpty
-            let producer = (attrs[PDFDocumentAttribute.producerAttribute] as? String)?.nonEmpty
-            let creator = (attrs[PDFDocumentAttribute.creatorAttribute] as? String)?.nonEmpty
-            let title = (attrs[PDFDocumentAttribute.titleAttribute] as? String)?.nonEmpty
-            let changeCount = i == 0 ? 0 : PDFHistory.compare(valid[i - 1].snapshot, item.snapshot, revision: i + 1, startingAt: 0).count
-            let role: HistoricalVersion.Role = if i == 0 {
-                .original
-            } else if i == valid.count - 1 {
-                .current
-            } else {
-                .revision
-            }
-            result.append(HistoricalVersion(
-                id: "pdf-rev-\(i + 1)",
-                index: i + 1,
-                source: .pdfRevision,
-                role: role,
-                date: modDate ?? createDate,
-                author: author,
-                software: producer ?? creator,
-                title: title,
-                pageCount: item.doc.pageCount,
-                byteCount: item.end,
-                changeCount: changeCount,
-                fileSuffix: "v\(i + 1)",
-                byteEnd: item.end,
-                cutoff: nil,
-                acceptAllTrackedChanges: false
-            ))
-        }
-        return result
+    /// Read history and reconstructable versions together without retaining or opening each PDF twice.
+    public static func inspect(_ url: URL) -> (history: ChangeHistory?, versions: [HistoricalVersion]) {
+        if url.pathExtension.lowercased() == "pdf" { return PDFHistory.inspect(url) }
+        guard let history = ChangeHistory.read(url) else { return (nil, []) }
+        return (history, history.hasRecordedChanges ? wordVersions(in: url) : [])
     }
 
     // MARK: - Word Versions
@@ -603,7 +546,7 @@ enum WordReconstructor {
                 continue
             }
 
-            if rangeMarkers.contains(name) || (name == "w:r" && containsCommentReference(child)) {
+            if rangeMarkers.contains(name) || name == "w:commentReference" {
                 element.removeChild(at: index)
             } else if insertTags.contains(name) {
                 if isAccepted(child, cutoff: cutoff) {
@@ -667,10 +610,6 @@ enum WordReconstructor {
             for el in root.elements(forName: "w:trackRevisions") { el.detach() }
         }
         return [UInt8](document.xmlData(options: [.nodePreserveAll]))
-    }
-
-    private static func containsCommentReference(_ run: XMLElement) -> Bool {
-        (run.children ?? []).contains { ($0 as? XMLElement)?.name == "w:commentReference" }
     }
 
     private static func removeRelationships(to parts: Set<String>, in data: Data) throws -> [UInt8] {

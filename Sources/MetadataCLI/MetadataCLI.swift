@@ -9,7 +9,6 @@ import MetadataKit
 ///   metadata --version
 @main
 struct MetadataCLI {
-    private static let fallbackVersion = "1.3.3"
 
     struct ParsedArgs {
         let positionals: [String]
@@ -79,19 +78,7 @@ struct MetadataCLI {
     }
 
     private static func cliVersion() -> String {
-        let executableURL = resolvedExecutableURL()
-        // When embedded in a macOS bundle (<App>.app/Contents/MacOS/metadata), read CFBundleShortVersionString.
-        let infoPlist = executableURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Info.plist")
-        if let data = try? Data(contentsOf: infoPlist),
-           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-           let version = plist["CFBundleShortVersionString"] as? String,
-           !version.isEmpty {
-            return version
-        }
-        return fallbackVersion
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
     }
 
     private static func resolvedExecutableURL() -> URL {
@@ -167,12 +154,14 @@ struct MetadataCLI {
                 guard valueOptions.contains(key) else {
                     throw CLIError.invalidOption(key)
                 }
+                guard options[key] == nil else { throw CLIError.invalidOption(key) }
+                try validateOption(key, value: val)
                 options[key] = val
                 i += 1
                 continue
             }
             if booleanFlags.contains(arg) {
-                flags.insert(arg)
+                guard flags.insert(arg).inserted else { throw CLIError.invalidOption(arg) }
                 i += 1
                 continue
             }
@@ -180,6 +169,8 @@ struct MetadataCLI {
                 guard i + 1 < args.count else {
                     throw CLIError.missingValue(arg)
                 }
+                guard options[arg] == nil else { throw CLIError.invalidOption(arg) }
+                try validateOption(arg, value: args[i + 1])
                 options[arg] = args[i + 1]
                 i += 2
                 continue
@@ -193,8 +184,21 @@ struct MetadataCLI {
         return ParsedArgs(positionals: positionals, flags: flags, options: options)
     }
 
+    private static func validateOption(_ key: String, value: String) throws {
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !value.hasPrefix("-") || (key == "--seconds" && Double(value) != nil) else {
+            throw CLIError.missingValue(key)
+        }
+    }
+
+    /// Include broken symbolic links. The actual writes also use exclusive creation.
+    private static func requireNewFile(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) != 0, errno == ENOENT else { throw CLIError.invalidOutputPath(url.path) }
+    }
+
     private static func resolveOutputURL(raw: String, source: URL) throws -> URL {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw
         guard !trimmed.isEmpty else {
             throw CLIError.invalidOutputPath(raw)
         }
@@ -228,6 +232,10 @@ struct MetadataCLI {
           metadata diff <file1> <file2> [--json]
           metadata timeshift <file> --seconds <signed-seconds> [--dry-run] [--json]
           metadata --version
+
+        OUTPUTS:
+          --output and --cert require new files. Omitting --output edits the original.
+          A completed preset may intentionally retain information. Check verifiedClean before sharing.
 
         PRESETS:
           social   Strip GPS, camera/device serials, software, origin, embedded thumbnails & unique IDs
@@ -268,10 +276,11 @@ struct MetadataCLI {
         let asJSON = parsed.flags.contains("--json")
         let failOnFindings = parsed.flags.contains("--fail-on-findings")
         let url = URL(fileURLWithPath: filePath)
-        let sections = try await MetadataFile.load(url, exiftool: exiftool)
-        let findings = Findings.analyze(sections)
-        let history = ChangeHistory.read(url)
-        let fakeRedactions = FakeRedactionDetector.detect(in: url)
+        let inspection = try await SanitizationCertificate.Inspection.read(url, exiftool: exiftool)
+        let sections = inspection.sections
+        let findings = inspection.findings
+        let history = inspection.history
+        let fakeRedactions = inspection.fakeRedactions
         let previewField = sections.flatMap(\.fields).first {
             $0.kind == .binary && ["ThumbnailImage", "PreviewImage", "Thumbnail", "JpgFromRaw"].contains($0.id.name)
         }
@@ -284,14 +293,20 @@ struct MetadataCLI {
             url: url, sections: sections, history: history,
             embeddedPreview: previewData, fakeRedactions: fakeRedactions
         )
-        let revisions = history?.revisions ?? 1
-        let hasRisks = !findings.isEmpty || revisions > 1 || !fakeRedactions.isEmpty
+        let revisions = history?.revisions ?? 0
+        let hasRisks = inspection.hasRisks
 
         if asJSON {
+            struct AuditFinding: Encodable {
+                let category: String
+                let count: Int
+                let sampleValues: [String]
+            }
             struct Payload: Encodable {
                 let file: String
                 let path: String
-                let findings: [SanitizationCertificate.FindingSummary]
+                let findings: [AuditFinding]
+                let sensitiveDetails: [String: Int]
                 let revisions: Int
                 let historyChanges: Int
                 let fakeRedactions: [FakeRedactionFinding]
@@ -303,9 +318,10 @@ struct MetadataCLI {
             let payload = Payload(
                 file: url.lastPathComponent,
                 path: url.path,
-                findings: SanitizationCertificate.summarize(findings),
+                findings: findings.map { AuditFinding(category: $0.kind.rawValue, count: $0.fields.count, sampleValues: $0.values) },
+                sensitiveDetails: Dictionary(grouping: inspection.details, by: { $0.kind.rawValue }).mapValues(\.count),
                 revisions: revisions,
-                historyChanges: history?.changes.count ?? 0,
+                historyChanges: history?.recordedChangeCount ?? 0,
                 fakeRedactions: fakeRedactions,
                 authenticity: auth.signals,
                 hasC2PA: auth.hasC2PA,
@@ -319,8 +335,9 @@ struct MetadataCLI {
             for f in findings {
                 print("    - [\(f.kind.rawValue)] \(f.values.prefix(2).joined(separator: ", "))")
             }
-            if let history, history.revisions > 1 || !history.changes.isEmpty {
-                print("  History: \(history.revisions) revision(s), \(history.changes.count) recorded change(s)")
+            print("  Sensitive values: \(inspection.details.count)")
+            if let history, history.hasRecordedChanges {
+                print("  History: \(history.revisions) revision(s), \(history.recordedChangeCount) recorded change(s)")
             }
             if !fakeRedactions.isEmpty {
                 print("  FAKE REDACTIONS: \(fakeRedactions.count) region(s)")
@@ -372,8 +389,25 @@ struct MetadataCLI {
         }
         let certPath = parsed.options["--cert"]
 
-        let beforeSections = try await MetadataFile.load(source, exiftool: exiftool)
-        let beforeHistory = ChangeHistory.read(source)
+        let isCopy = parsed.options["--output"] != nil
+        if isCopy {
+            try requireNewFile(destination)
+            guard destination.pathExtension.lowercased() == source.pathExtension.lowercased() else {
+                throw CLIError.invalidOutputPath(destination.path)
+            }
+        }
+        let certURL = certPath.map { URL(fileURLWithPath: $0) }
+        if let certURL {
+            try requireNewFile(certURL)
+            let path = certURL.standardizedFileURL.resolvingSymlinksInPath().path
+            guard ["pdf", "json"].contains(certURL.pathExtension.lowercased()), !certURL.hasDirectoryPath,
+                  path.caseInsensitiveCompare(destination.standardizedFileURL.resolvingSymlinksInPath().path) != .orderedSame else {
+                throw CLIError.invalidOutputPath(certURL.path)
+            }
+        }
+        let original = try await SanitizationCertificate.Inspection.read(source, exiftool: exiftool)
+        let beforeSections = original.sections
+        let beforeHistory = original.history
         let plan = BatchPlanner.planPreset(url: source, sections: beforeSections, history: beforeHistory, preset: preset)
 
         if dryRun {
@@ -410,39 +444,40 @@ struct MetadataCLI {
             return
         }
 
-        let before = try SanitizationCertificate.Audit(
-            of: source,
-            findings: Findings.analyze(beforeSections),
-            revisionCount: beforeHistory?.revisions ?? 1,
-            fakeRedactionCount: FakeRedactionDetector.detect(in: source).count
-        )
-
+        let before = try certURL.map { _ in try original.audit(of: source) }
+        if let certURL {
+            try FileManager.default.createDirectory(at: certURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try requireNewFile(certURL)
+        }
+        try original.checkUnchanged(source)
         let remainingFields: [FieldID]
-        if destination.standardizedFileURL == source.standardizedFileURL {
-            remainingFields = try await MetadataFile.save(source, plan.changes, exiftool: exiftool)
+        if isCopy {
+            remainingFields = try await MetadataFile.exportCleanCopy(from: source, to: destination, changes: plan.changes, exiftool: exiftool) { staged, remaining in
+                guard remaining.isEmpty else { throw CLIError.usage("Selected metadata could not be removed.") }
+                let inspected = try await SanitizationCertificate.Inspection.read(staged, exiftool: exiftool)
+                if plan.removesHistory, inspected.history?.hasRecordedChanges == true {
+                    throw CLIError.usage("Document history is still present.")
+                }
+                try original.checkUnchanged(source)
+            }
         } else {
-            remainingFields = try await MetadataFile.exportCleanCopy(from: source, to: destination, changes: plan.changes, exiftool: exiftool)
+            remainingFields = try await MetadataFile.save(source, plan.changes, exiftool: exiftool)
         }
 
-        var verifiedClean: Bool?
-        var writtenCertPath: String?
-        if let certPath {
-            let cert = SanitizationCertificate(
-                fileName: destination.lastPathComponent,
-                before: before,
-                after: try await .read(destination, exiftool: exiftool),
-                removedFieldCount: plan.removalCount,
-                historyScrubbed: plan.removesHistory
-            )
-            let certURL = URL(fileURLWithPath: certPath)
-            try FileManager.default.createDirectory(at: certURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if certURL.pathExtension.lowercased() == "pdf" {
-                try cert.renderPDF().write(to: certURL)
-            } else {
-                try cert.encodeJSON().write(to: certURL)
-            }
-            verifiedClean = cert.verifiedClean
-            writtenCertPath = certURL.path
+        let result = try await SanitizationCertificate.Inspection.read(destination, exiftool: exiftool)
+        let removed = result.removedFieldCount(since: original)
+        let scrubbed = beforeHistory?.hasRecordedChanges == true && result.history?.hasRecordedChanges != true
+        let verifiedClean = !result.hasRisks && remainingFields.isEmpty
+        guard remainingFields.isEmpty, !plan.removesHistory || result.history?.hasRecordedChanges != true else {
+            throw CLIError.usage("Read-back found metadata that could not be removed. Review the file before sharing.")
+        }
+        if let certURL, let before {
+            let cert = SanitizationCertificate(fileName: destination.lastPathComponent,
+                                                before: before, after: try result.audit(of: destination))
+            let data = try certURL.pathExtension.lowercased() == "pdf" ? cert.renderPDF() : cert.encodeJSON()
+            guard !data.isEmpty else { throw CocoaError(.fileWriteUnknown) }
+            try result.checkUnchanged(destination)
+            try data.write(to: certURL, options: .withoutOverwriting)
         }
 
         if asJSON {
@@ -462,17 +497,17 @@ struct MetadataCLI {
                 destination: destination.path,
                 preset: preset.rawValue,
                 dryRun: false,
-                removedFieldCount: plan.removalCount,
-                historyScrubbed: plan.removesHistory,
+                removedFieldCount: removed,
+                historyScrubbed: scrubbed,
                 remainingReadOnlyFields: remainingFields.map { "\($0.group):\($0.name)" },
-                certificatePath: writtenCertPath,
+                certificatePath: certURL?.path,
                 verifiedClean: verifiedClean
             )))
         } else {
-            if let writtenCertPath, let verifiedClean {
+            if let writtenCertPath = certURL?.path {
                 print("Certificate written to \(writtenCertPath) (verifiedClean=\(verifiedClean))")
             }
-            print("Cleaned \(destination.path) using preset '\(preset.rawValue)' (\(plan.removalCount) fields, historyScrubbed=\(plan.removesHistory)).")
+            print("Cleaned \(destination.path) using preset '\(preset.rawValue)' (\(removed) fields, historyScrubbed=\(scrubbed), verifiedClean=\(verifiedClean)).")
         }
     }
 
@@ -482,11 +517,11 @@ struct MetadataCLI {
             print("usage: metadata diff <file1> <file2> [--json]")
             return
         }
-        guard parsed.positionals.count == 2 else {
+        guard parsed.positionals.count == 2, let first = parsed.positionals.first, let last = parsed.positionals.last else {
             throw CLIError.usage("usage: metadata diff <file1> <file2> [--json]")
         }
-        let leftURL = URL(fileURLWithPath: parsed.positionals[0])
-        let rightURL = URL(fileURLWithPath: parsed.positionals[1])
+        let leftURL = URL(fileURLWithPath: first)
+        let rightURL = URL(fileURLWithPath: last)
         let left = try await MetadataFile.load(leftURL, exiftool: exiftool)
         let right = try await MetadataFile.load(rightURL, exiftool: exiftool)
         let summary = MetadataDiff.compare(left: left, right: right)
@@ -548,6 +583,7 @@ struct MetadataCLI {
         let asJSON = parsed.flags.contains("--json")
         let url = URL(fileURLWithPath: filePath)
         let offset = TimeShiftOffset(seconds: seconds)
+        guard offset.isValid else { throw CLIError.invalidSeconds(secStr) }
         let sections = try await MetadataFile.load(url, exiftool: exiftool)
         let plan = MetadataTimeShift.plan(url: url, sections: sections, offset: offset)
 

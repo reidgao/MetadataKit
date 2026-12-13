@@ -226,7 +226,7 @@ private func pdfKitTitle(_ url: URL) -> String? {
             #expect(after.ino == before.ino, "\(name)")
             #expect(after.mtime.tv_sec == 1_600_000_000, "\(name)")
             #expect(after.birth.tv_sec == before.birth.tv_sec, "\(name)")
-            #expect(FileAttributes.xattrNames(url.path) == ["com.apple.quarantine"], "\(name)")
+            #expect(try FileAttributes.xattrNames(url.path) == ["com.apple.quarantine"], "\(name)")
             #expect(try url.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate == added)
             let s = try await MetadataFile.load(url, exiftool: Support.exiftool)
             #expect(Support.value(s, "Title", group: group) == "T", "\(name)")
@@ -247,15 +247,15 @@ private func pdfKitTitle(_ url: URL) -> String? {
                     FieldID(group: "System", name: "FileModifyDate"): "2001-02-03 04:05:06",
                     FieldID(group: "System", name: "FileCreateDate"): "2000-01-01 00:00:00",
                 ],
-                deletions: [FieldID(group: "XAttr", name: "com.apple.quarantine")]),
+                deletions: [FieldID(group: "XAttr", name: "com.apple.metadata:kMDItemWhereFroms")]),
             exiftool: Support.exiftool)
         let s = try await MetadataFile.load(url, exiftool: Support.exiftool)
         #expect(Support.value(s, "FileModifyDate", group: "System") == "2001-02-03 04:05:06")
         #expect(Support.value(s, "FileCreateDate", group: "System") == "2000-01-01 00:00:00")
-        #expect(FileAttributes.xattrNames(url.path) == ["com.apple.metadata:kMDItemWhereFroms"])
+        #expect(try FileAttributes.xattrNames(url.path) == ["com.apple.quarantine"])
 
         try await MetadataFile.save(url, Changes(deletions: [FieldID(group: "XAttr", name: "all")]), exiftool: Support.exiftool)
-        #expect(FileAttributes.xattrNames(url.path).isEmpty)
+        #expect(try FileAttributes.xattrNames(url.path) == ["com.apple.quarantine"])
     }
 }
 

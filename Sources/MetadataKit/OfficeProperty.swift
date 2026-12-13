@@ -80,12 +80,12 @@ public enum DateText {
         return nil
     }
 
-    private static let zoneSuffixRegex = try! NSRegularExpression(pattern: "(Z|[+-]\\d{2}:?\\d{2})$")
+    private static let zoneSuffixRegex = try? NSRegularExpression(pattern: "(Z|[+-]\\d{2}:?\\d{2})$")
 
     /// The trailing time zone of a date string ("Z", "+08:00"), if any.
     public static func zoneSuffix(_ text: String) -> String {
         let ns = text as NSString
-        guard let m = zoneSuffixRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)), text.count > 16 else { return "" }
+        guard let m = zoneSuffixRegex?.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)), text.count > 16 else { return "" }
         return ns.substring(with: m.range)
     }
 
