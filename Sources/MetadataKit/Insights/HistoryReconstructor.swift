@@ -121,11 +121,7 @@ public enum HistoryReconstructor {
     public static func reconstruct(_ version: HistoricalVersion, from url: URL) throws -> Data {
         switch version.source {
         case .pdfRevision:
-            let data = try Data(contentsOf: url)
-            guard let end = version.byteEnd, end > 0, end <= data.count else {
-                throw MetadataError.malformed(detail: "PDF revision boundary out of range")
-            }
-            let slice = Data(data.prefix(end))
+            let slice = try revision(version, in: Data(contentsOf: url))
             guard PDFDocument(data: slice) != nil else {
                 throw MetadataError.malformed(detail: "Reconstructed PDF revision could not be opened")
             }
@@ -141,26 +137,36 @@ public enum HistoryReconstructor {
         }
     }
 
+    private static func revision(_ version: HistoricalVersion, in bytes: Data) throws -> Data {
+        guard version.source == .pdfRevision, let end = version.byteEnd, end > 0, end <= bytes.count else {
+            throw MetadataError.malformed(detail: "PDF revision boundary out of range")
+        }
+        return bytes.prefix(end)
+    }
+
+    /// Both slices retain one immutable read, including when comparing two intermediate revisions.
+    public static func comparePDF(in url: URL, from earlier: HistoricalVersion, to later: HistoricalVersion)
+        throws -> (before: Data, after: Data, diff: PDFVersionDiff)? {
+        guard earlier.index < later.index else { return nil }
+        let bytes = try Data(contentsOf: url)
+        try Task.checkCancellation()
+        let before = try revision(earlier, in: bytes)
+        let after = try revision(later, in: bytes)
+        guard before.count < after.count, let diff = diffPDF(from: before, to: after) else { return nil }
+        return (before, after, diff)
+    }
+
     /// Compares any two reconstructed PDF versions and identifies changed text, form fields, annotations,
     /// metadata properties, and affected pages.
     public static func diffPDF(from oldData: Data, to newData: Data) -> PDFVersionDiff? {
         guard let oldDoc = PDFDocument(data: oldData), let newDoc = PDFDocument(data: newData) else { return nil }
         let oldSnap = PDFHistory.snapshot(oldDoc)
         let newSnap = PDFHistory.snapshot(newDoc)
+        guard !Task.isCancelled, !oldDoc.isLocked, !newDoc.isLocked,
+              oldSnap.pages.count == oldDoc.pageCount, newSnap.pages.count == newDoc.pageCount else { return nil }
         let changes = PDFHistory.compare(oldSnap, newSnap, revision: nil, startingAt: 0)
 
-        var fieldToPage: [String: Int] = [:]
-        for doc in [newDoc, oldDoc] {
-            for p in 0..<doc.pageCount {
-                guard let page = doc.page(at: p) else { continue }
-                for ann in page.annotations where ann.type == "Widget" {
-                    if let name = ann.fieldName, fieldToPage[name] == nil {
-                        fieldToPage[name] = p + 1
-                    }
-                }
-            }
-        }
-
+        guard !Task.isCancelled else { return nil }
         var changedPages = Set<Int>()
         var changePages: [Int: Int] = [:]
         var propertyDiffs: [VersionPropertyDiff] = []
@@ -180,7 +186,7 @@ public enum HistoryReconstructor {
                     changePages[change.id] = page
                 }
             case .formField:
-                if let page = fieldToPage[change.place] {
+                if let page = newSnap.fieldPages[change.place] ?? oldSnap.fieldPages[change.place] {
                     changedPages.insert(page)
                     changePages[change.id] = page
                 }
@@ -237,6 +243,7 @@ public enum HistoryReconstructor {
         var seenCommentIDs = Set<String>()
 
         for (pIdx, para) in parsed.paragraphs.enumerated() {
+            guard !Task.isCancelled else { return nil }
             var segments: [WordVersionDiff.Segment] = []
             var beforeParts: [String] = []
             var afterParts: [String] = []

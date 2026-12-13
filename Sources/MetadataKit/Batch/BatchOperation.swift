@@ -201,7 +201,7 @@ public enum BatchPlanner {
     }
 
     /// Replace a group wipe with the actual remaining field deletions when an explicit edit wins.
-    static func preserve(_ id: FieldID, in deletions: inout Set<FieldID>, fields: [Field]) {
+    public static func preserve(_ id: FieldID, in deletions: inout Set<FieldID>, fields: [Field]) {
         if deletions.remove(FieldID(group: id.group, name: "all")) != nil {
             for field in fields where field.id.group == id.group && field.isDeletable && !field.value.isEmpty {
                 deletions.insert(field.id)

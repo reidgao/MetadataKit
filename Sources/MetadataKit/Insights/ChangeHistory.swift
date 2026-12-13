@@ -77,6 +77,7 @@ enum PDFHistory {
         var properties: [String: String] = [:]
         var pages: [[String]] = []
         var fields: [String: String] = [:]
+        var fieldPages: [String: Int] = [:]
         var notes: [Note] = []
     }
 
@@ -191,6 +192,7 @@ enum PDFHistory {
             snapshot.pages.append(Array(lines.filter { !$0.isEmpty }.prefix(maxLinesPerPage)))
             for annotation in page.annotations {
                 if annotation.type == "Widget", let name = annotation.fieldName {
+                    if snapshot.fieldPages[name] == nil { snapshot.fieldPages[name] = index + 1 }
                     snapshot.fields[name] = annotation.widgetStringValue ?? annotation.buttonWidgetStateString
                 } else if annotation.type != "Link" {
                     snapshot.notes.append(Note(page: index + 1, type: annotation.type ?? "", contents: annotation.contents ?? "",
@@ -222,6 +224,7 @@ enum PDFHistory {
             add(.pageCount, "", "\(old.pages.count)", "\(new.pages.count)")
         }
         for page in 0..<min(old.pages.count, new.pages.count) {
+            if Task.isCancelled { return [] }
             for (before, after) in lineChanges(old.pages[page], new.pages[page]) {
                 add(.text, "\(page + 1)", before, after)
             }
@@ -242,30 +245,37 @@ enum PDFHistory {
     /// Lines removed and added between two versions of a page, a removed line paired with the line that
     /// took its place.
     static func lineChanges(_ old: [String], _ new: [String]) -> [(String?, String?)] {
+        guard old != new else { return [] }
+        // Pair within the same run of edits. The anchor is the number of unchanged
+        // lines before each edit, independent of earlier insertions and deletions.
         let difference = new.difference(from: old)
-        var removed: [Int: String] = [:]
-        var inserted: [Int: String] = [:]
-        for change in difference {
-            switch change {
-            case .remove(let offset, let line, _): removed[offset] = line
-            case .insert(let offset, let line, _): inserted[offset] = line
+        var deletions = [(anchor: Int, line: String)]()
+        var additions = [(anchor: Int, line: String)]()
+        for edit in difference.removals {
+            if case let .remove(offset, line, _) = edit {
+                deletions.append((offset - deletions.count, line))
+            }
+        }
+        for edit in difference.insertions {
+            if case let .insert(offset, line, _) = edit {
+                additions.append((offset - additions.count, line))
             }
         }
         var result: [(String?, String?)] = []
-        var usedInsertions = Set<Int>()
-        for offset in removed.keys.sorted() {
-            // A line replaced in place has the same position in both versions, give or take earlier edits.
-            let shift = inserted.keys.filter { $0 < offset }.count - removed.keys.filter { $0 < offset }.count
-            if let partner = inserted[offset + shift], !usedInsertions.contains(offset + shift) {
-                usedInsertions.insert(offset + shift)
-                result.append((removed[offset], partner))
+        var remaining = additions[...]
+        for removed in deletions {
+            while let added = remaining.first, added.anchor < removed.anchor {
+                result.append((nil, added.line))
+                remaining = remaining.dropFirst()
+            }
+            if let added = remaining.first, added.anchor == removed.anchor {
+                result.append((removed.line, added.line))
+                remaining = remaining.dropFirst()
             } else {
-                result.append((removed[offset], nil))
+                result.append((removed.line, nil))
             }
         }
-        for offset in inserted.keys.sorted() where !usedInsertions.contains(offset) {
-            result.append((nil, inserted[offset]))
-        }
+        result.append(contentsOf: remaining.map { (nil, $0.line) })
         return result
     }
 }

@@ -3,6 +3,15 @@ import Testing
 @testable import MetadataKit
 
 @Suite struct InsightsTests {
+    @Test(arguments: ["RelativeAltitude", "GimbalPitchDegree"])
+    func aerialCaptureFields(name: String) {
+        func field(_ group: String) -> Field {
+            Field(id: FieldID(group: group, name: name), value: "12.0", isEditable: false, isDeletable: false)
+        }
+        #expect(FieldCatalog.isCommon(field("XMP-drone-dji")))
+        #expect(!FieldCatalog.isCommon(field("DJI")))
+    }
+
     @Test func photoFindings() async throws {
         let s = try await MetadataFile.load(Support.fixture("ExifTool.jpg"), exiftool: Support.exiftool)
         let findings = Findings.analyze(s)

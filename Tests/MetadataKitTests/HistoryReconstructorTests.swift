@@ -6,6 +6,29 @@ import Testing
 @Suite struct HistoryReconstructorTests {
     // MARK: - PDF reconstruction & diff
 
+    @Test func pdfComparisonUsesBothRequestedBoundariesAndTheSamePageMapping() throws {
+        let url = Support.fixture("Revisions.pdf")
+        let versions = HistoryReconstructor.versions(in: url)
+        let start = try #require(versions.first)
+        let midpoint = try #require(versions.dropFirst().first)
+        let pair = try #require(try HistoryReconstructor.comparePDF(in: url, from: start, to: midpoint))
+        let first = try HistoryReconstructor.reconstruct(start, from: url)
+        let second = try HistoryReconstructor.reconstruct(midpoint, from: url)
+        #expect(pair.before == first && pair.after == second)
+        #expect(pair.diff == HistoryReconstructor.diffPDF(from: first, to: second))
+        #expect(try HistoryReconstructor.comparePDF(in: url, from: midpoint, to: start) == nil)
+        #expect(try HistoryReconstructor.comparePDF(in: url, from: start, to: start) == nil)
+    }
+
+    @Test func linePairingFollowsUnchangedAnchorsAcrossMultipleEdits() {
+        let before = ["Start", "Price", "Freight", "Tax", "Subtotal", "Due date", "End"]
+        let after = ["Intro", "Preface", "Start", "Amount", "Shipping", "Tax", "Total", "End", "Signature"]
+        let result = PDFHistory.lineChanges(before, after)
+        #expect(result.map { $0.0 } == [nil, nil, "Price", "Freight", "Subtotal", "Due date", nil])
+        #expect(result.map { $0.1 } == ["Intro", "Preface", "Amount", "Shipping", "Total", nil, "Signature"])
+        #expect(PDFHistory.lineChanges(after, after).isEmpty)
+    }
+
     @Test func pdfReconstructsEarlierRevisionAndDiffsChanges() throws {
         let url = Support.fixture("Edited.pdf")
         let versions = HistoryReconstructor.versions(in: url)
@@ -27,6 +50,8 @@ import Testing
 
         let diff = try #require(HistoryReconstructor.diffPDF(from: v1Data, to: v2Data))
         #expect(diff.changedPages.contains(1))
+        let amount = try #require(diff.changes.first { $0.kind == .formField && $0.place == "Amount" })
+        #expect(diff.changePages[amount.id] == 1)
         #expect(diff.propertyDiffs.contains { $0.key == "Title" && $0.before == "Draft invoice" && $0.after == "Final invoice" })
         #expect(diff.changes.contains { $0.kind == .text && $0.before == "Total: 1,000 USD" && $0.after == "Total: 10,000 USD" })
         #expect(diff.changes.contains { $0.kind == .formField && $0.place == "Amount" && $0.before == "1000" && $0.after == "10000" })

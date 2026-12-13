@@ -49,9 +49,7 @@ public enum Findings {
              "InternalSerialNumber", "CameraSerialNumber", "HostComputer", "DeviceManufacturer", "DeviceModel"].contains(id.name)
         }),
         (.software, { id in
-            (id.group == "PDF" && id.name == "Creator")
-                || ["Software", "CreatorTool", "Application", "AppVersion", "Producer", "Encoder", "Template",
-                    "HistorySoftwareAgent", "Generator", "MetaGenerator", "Identification"].contains(id.name)
+            SoftwareBrand.accepts(id) || ["AppVersion", "Template", "Producer"].contains(id.name)
         }),
         (.origin, { id in
             ["WhereFroms", "com.apple.metadata:kMDItemWhereFroms", "HyperlinkBase", "WebStatement",

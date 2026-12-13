@@ -41,6 +41,7 @@ public struct MetadataSummary: Equatable, Sendable {
 
     private static let softwareTagPriority: [String] = [
         "Software", "CreatorTool", "Application", "Creator", "Producer", "Encoder", "Generator",
+        "MetaGenerator", "Identification", "WritingApp", "EncodingTool", "MuxingApp",
     ]
 
     private static let dateTagPriority: [String] = [
@@ -136,8 +137,7 @@ public struct MetadataSummary: Equatable, Sendable {
     private static func extractSoftware(from fields: [Field]) -> String? {
         for tag in softwareTagPriority {
             for field in fields where field.id.name == tag {
-                // Only treat `Creator` as software when it belongs to a PDF Info dictionary.
-                if tag == "Creator" && field.id.group != "PDF" { continue }
+                guard SoftwareBrand.accepts(field.id) else { continue }
                 let value = cleanScalar(field.value)
                 guard !value.isEmpty else { continue }
                 return truncate(value, limit: 40)

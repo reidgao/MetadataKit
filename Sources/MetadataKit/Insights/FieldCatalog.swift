@@ -25,6 +25,8 @@ public enum FieldCatalog {
         "People", "Personality", "HierarchicalSubject", "TagsList",
         // Audio and video
         "Album", "AlbumArtist", "Genre", "Year", "Track", "Composer", "Comment", "Duration", "Encoder",
+        "AudioFormat", "AudioBitrate", "SampleRate", "AudioSampleRate", "AudioChannels", "ChannelMode",
+        "AvgBitrate", "VideoFrameRate", "CompressorName", "MediaDuration",
         "GPSCoordinates", "ContentCreateDate", "LocationInformation", "Picture", "CoverArt",
         // File and system
         "FileType", "FileSize", "FileCreateDate", "FileModifyDate", "Thumbnail", "ThumbnailImage", "PreviewImage",
@@ -39,6 +41,7 @@ public enum FieldCatalog {
     public static func isCommon(_ field: Field) -> Bool {
         guard field.id.copy == 0 else { return false }
         if commonGroups.contains(field.id.group) { return true }
+        if field.id.group == "XMP-drone-dji", ["RelativeAltitude", "GimbalPitchDegree"].contains(field.id.name) { return true }
         if detailGroups.contains(where: field.id.group.hasPrefix) || isMakerNotes(field.id.group) { return false }
         if field.id.group == "Composite" { return ["GPSPosition", "ImageSize", "Megapixels", "Duration"].contains(field.id.name) }
         if field.id.group == "File" { return ["FileType", "ImageSize", "Comment"].contains(field.id.name) }

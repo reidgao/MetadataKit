@@ -110,6 +110,7 @@ public enum AuthenticityAnalyzer {
         embeddedPreview: Data? = nil,
         fakeRedactions: [FakeRedactionFinding] = []
     ) -> AuthenticityReport {
+        let bundle = MetadataError.messages
         var signals: [AuthenticitySignal] = []
         let fields = sections.flatMap(\.fields).filter { !$0.value.isEmpty }
 
@@ -120,8 +121,8 @@ public enum AuthenticityAnalyzer {
             signals.append(AuthenticitySignal(
                 kind: .fakeRedaction,
                 severity: .high,
-                title: "Selectable text hidden under black box",
-                detail: "\(fakeRedactions.count) covered region(s) on page \(pages) still expose text (e.g. “\(sample)”)."
+                title: String(localized: "Selectable text hidden under black box", bundle: bundle),
+                detail: String(localized: "\(fakeRedactions.count.formatted()) covered region(s) on page \(pages) still expose text (e.g. “\(sample)”).", bundle: bundle)
             ))
         }
 
@@ -132,11 +133,13 @@ public enum AuthenticityAnalyzer {
             divergence = diff
             if diff.aspectDelta > 0.08 || diff.pixelDelta > 0.11 || diff.maxTileDelta > 0.28 {
                 let pct = Int((max(diff.pixelDelta, diff.maxTileDelta) * 100).rounded())
+                let difference = (Double(pct) / 100).formatted(.percent.precision(.fractionLength(0)))
+                let aspect = diff.aspectDelta.formatted(.number.precision(.fractionLength(2)))
                 signals.append(AuthenticitySignal(
                     kind: .thumbnailMismatch,
                     severity: .high,
-                    title: "Embedded thumbnail differs from main image",
-                    detail: "EXIF preview diverges by up to \(pct)% from the visible image (aspect diff \(String(format: "%.2f", diff.aspectDelta))) — likely cropped or retouched after capture."
+                    title: String(localized: "Embedded thumbnail differs from main image", bundle: bundle),
+                    detail: String(localized: "The EXIF preview differs by up to \(difference) (aspect ratio difference \(aspect)). Cropping or retouching can cause this.", bundle: bundle)
                 ))
             }
         }
@@ -144,12 +147,12 @@ public enum AuthenticityAnalyzer {
         // 3. Recoverable revisions / tracked changes
         if let history, history.hasRecordedChanges {
             let desc = history.revisions > 1
-                ? "\(history.revisions) embedded revisions and \(history.recordedChangeCount) recorded change(s) remain recoverable."
-                : "\(history.recordedChangeCount) tracked change(s) or comment(s) remain inside the document."
+                ? String(localized: "\(history.revisions.formatted()) embedded revisions and \(history.recordedChangeCount.formatted()) recorded change(s) remain recoverable.", bundle: bundle)
+                : String(localized: "\(history.recordedChangeCount.formatted()) tracked change(s) or comment(s) remain inside the document.", bundle: bundle)
             signals.append(AuthenticitySignal(
                 kind: .hiddenRevisions,
                 severity: .high,
-                title: "Recoverable edit history embedded",
+                title: String(localized: "Recoverable edit history embedded", bundle: bundle),
                 detail: desc
             ))
         }
@@ -159,7 +162,7 @@ public enum AuthenticityAnalyzer {
             signals.append(AuthenticitySignal(
                 kind: .timestampAnomaly,
                 severity: .medium,
-                title: "Timestamp inconsistency detected",
+                title: String(localized: "Timestamp inconsistency detected", bundle: bundle),
                 detail: anomaly
             ))
         }
@@ -172,8 +175,8 @@ public enum AuthenticityAnalyzer {
             signals.append(AuthenticitySignal(
                 kind: .authorMismatch,
                 severity: .medium,
-                title: "Last editor differs from original author",
-                detail: "Created by \(creator), last modified by \(editor)."
+                title: String(localized: "Last editor differs from original author", bundle: bundle),
+                detail: String(localized: "Created by \(creator), last modified by \(editor).", bundle: bundle)
             ))
         }
 
@@ -183,7 +186,7 @@ public enum AuthenticityAnalyzer {
             signals.append(AuthenticitySignal(
                 kind: .aiGenerated,
                 severity: .medium,
-                title: "AI generation or synthesis trace: \(aiGen)",
+                title: String(localized: "AI generation or synthesis trace: \(generatorLabel(aiGen))", bundle: bundle),
                 detail: aiEvidence
             ))
         }
@@ -191,8 +194,8 @@ public enum AuthenticityAnalyzer {
             signals.append(AuthenticitySignal(
                 kind: .c2paCredentials,
                 severity: .info,
-                title: String(localized: "C2PA marker detected", bundle: MetadataError.messages),
-                detail: String(localized: "The signature and issuer were not verified.", bundle: MetadataError.messages)
+                title: String(localized: "C2PA marker detected", bundle: bundle),
+                detail: String(localized: "The signature and issuer were not verified.", bundle: bundle)
             ))
         }
 
@@ -206,7 +209,7 @@ public enum AuthenticityAnalyzer {
                 signals.append(AuthenticitySignal(
                     kind: .editingSoftware,
                     severity: .info,
-                    title: "Processed with \(match.label)",
+                    title: String(localized: "Processed with \(match.label)", bundle: bundle),
                     detail: "\(sf.id.name): \(sf.value)"
                 ))
                 break
@@ -298,13 +301,13 @@ public enum AuthenticityAnalyzer {
         let modified = parseLooseDate(firstValue(in: fields, names: ["ModifyDate"]))
 
         if let c = created, let m = modified, m.timeIntervalSince(c) < -60 {
-            return "ModifyDate is earlier than CreateDate, which often indicates manual clock tampering or backdating."
+            return String(localized: "ModifyDate is earlier than CreateDate. The device clock may have changed.", bundle: MetadataError.messages)
         }
         if let o = orig, let c = created, c.timeIntervalSince(o) < -60 {
-            return "CreateDate precedes DateTimeOriginal by more than a minute."
+            return String(localized: "CreateDate precedes DateTimeOriginal by more than a minute.", bundle: MetadataError.messages)
         }
         if let o = orig, let m = modified, m.timeIntervalSince(o) < -60 {
-            return "ModifyDate precedes original capture DateTimeOriginal."
+            return String(localized: "ModifyDate precedes original capture DateTimeOriginal.", bundle: MetadataError.messages)
         }
         return nil
     }
@@ -327,6 +330,19 @@ public enum AuthenticityAnalyzer {
 
     // MARK: - C2PA & AI Provenance
 
+    /// Keep generator identifiers stable in the report and localize only their display names.
+    private static func generatorLabel(_ generator: String) -> String {
+        switch generator {
+        case "AI-Generated Media (IPTC DigitalSourceType)":
+            String(localized: "AI-Generated Media (IPTC DigitalSourceType)", bundle: MetadataError.messages)
+        case "AI-Edited Composite (IPTC DigitalSourceType)":
+            String(localized: "AI-Edited Composite (IPTC DigitalSourceType)", bundle: MetadataError.messages)
+        case "AI-Generated Media (C2PA / IPTC)":
+            String(localized: "AI-Generated Media (C2PA / IPTC)", bundle: MetadataError.messages)
+        default: generator
+        }
+    }
+
     private static func detectProvenance(url: URL, fields: [Field]) -> (hasC2PA: Bool, aiGenerator: String?, evidence: String) {
         var hasC2PA = false
         var aiGen: String? = nil
@@ -343,10 +359,10 @@ public enum AuthenticityAnalyzer {
             if aiGen == nil {
                 if nLower == "parameters" && (vLower.contains("steps:") || vLower.contains("cfg scale:")) {
                     aiGen = "Stable Diffusion"
-                    evidence = "Embedded generation parameters found in \(field.id.name)."
+                    evidence = String(localized: "Embedded generation parameters found in \(field.id.name).", bundle: MetadataError.messages)
                 } else if nLower == "workflow" && vLower.contains("\"class_type\"") {
                     aiGen = "ComfyUI"
-                    evidence = "Embedded node workflow JSON found in \(field.id.name)."
+                    evidence = String(localized: "Embedded node workflow JSON found in \(field.id.name).", bundle: MetadataError.messages)
                 } else if let hit = aiGeneratorPatterns.first(where: { vLower.contains($0.token) }) {
                     aiGen = hit.label
                     let snippet = field.value.count > 90 ? String(field.value.prefix(90)) + "…" : field.value
@@ -364,7 +380,7 @@ public enum AuthenticityAnalyzer {
             }
             if aiGen == nil && containsASCII(head, needle: "trainedAlgorithmicMedia") {
                 aiGen = "AI-Generated Media (C2PA / IPTC)"
-                evidence = "Detected trainedAlgorithmicMedia assertion in file header."
+                evidence = String(localized: "Detected trainedAlgorithmicMedia assertion in file header.", bundle: MetadataError.messages)
             }
         }
 

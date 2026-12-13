@@ -277,6 +277,98 @@
         }
       }
     },
+    "%@ covered region(s) on page %@ still expose text (e.g. “%@”).": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auf Seite %2$@ ist der Text an %1$@ verdeckten Stellen lesbar, etwa „%3$@“."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En las páginas %2$@ aún se puede leer texto en %1$@ zonas cubiertas, por ejemplo, «%3$@»."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aux pages %2$@, du texte reste lisible dans %1$@ zones masquées, dont « %3$@ »."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$@ ページの黒塗り部分 %1$@ か所で「%3$@」などの文字が読み取れます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$@페이지에서 가린 부분 %1$@곳의 텍스트가 여전히 보입니다. 예를 들어 “%3$@”을 읽을 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %2$@ 页有 %1$@ 处被遮挡的文字仍可读取，例如“%3$@”。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %2$@ 頁有 %1$@ 處被遮住的文字仍可讀取，例如「%3$@」。"
+          }
+        }
+      }
+    },
+    "%@ embedded revisions and %@ recorded change(s) remain recoverable.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ eingebettete Versionen sind wiederherstellbar. Anzahl der protokollierten Änderungen: %2$@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se pueden recuperar %1$@ versiones incrustadas y %2$@ cambios registrados."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il est possible de récupérer %1$@ versions intégrées et %2$@ modifications enregistrées."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "埋め込まれた %1$@ 個のバージョンと %2$@ 件の変更を復元できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내장된 버전 %1$@개와 기록된 변경 사항 %2$@건을 복원할 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍可恢复 %1$@ 个内嵌版本和 %2$@ 条修改记录。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍可復原 %1$@ 個內嵌版本和 %2$@ 筆修改記錄。"
+          }
+        }
+      }
+    },
     "%@ holds structured data and can’t be replaced with text.": {
       "localizations": {
         "de": {
@@ -319,6 +411,236 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "%@ 包含結構化資料，無法取代為文字。"
+          }
+        }
+      }
+    },
+    "%@ tracked change(s) or comment(s) remain inside the document.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Im Dokument sind noch Änderungen oder Kommentare enthalten (insgesamt %@)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El documento aún contiene cambios registrados o comentarios (%@ en total)."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le document contient encore des modifications suivies ou des commentaires (%@ au total)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文書内に変更履歴またはコメントが %@ 件残っています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "문서에 추적된 변경 사항 또는 댓글이 %@건 남아 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文档中还保留着 %@ 条修订或批注。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件中仍保留 %@ 筆修訂或註解。"
+          }
+        }
+      }
+    },
+    "AI generation or synthesis trace: %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hinweis auf KI-Erzeugung oder -Bearbeitung · %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indicios de generación o síntesis con IA · %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indice de génération ou de synthèse par IA · %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成または合成の痕跡（%@）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 생성 또는 합성 흔적 · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成或合成线索 · %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成或合成線索 · %@"
+          }
+        }
+      }
+    },
+    "AI-Edited Composite (IPTC DigitalSourceType)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KI-bearbeitetes Komposit (IPTC DigitalSourceType)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Composición editada con IA (IPTC DigitalSourceType)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Montage retouché par IA (IPTC DigitalSourceType)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 編集を含む合成画像（IPTC DigitalSourceType）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI로 편집한 합성 이미지(IPTC DigitalSourceType)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 编辑的合成图（IPTC DigitalSourceType）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 編輯的合成圖（IPTC DigitalSourceType）"
+          }
+        }
+      }
+    },
+    "AI-Generated Media (C2PA / IPTC)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KI-generierte Medien (C2PA / IPTC)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenido generado por IA (C2PA / IPTC)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenu généré par IA (C2PA / IPTC)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成メディア（C2PA / IPTC）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 생성 미디어(C2PA / IPTC)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成内容（C2PA / IPTC）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成內容（C2PA / IPTC）"
+          }
+        }
+      }
+    },
+    "AI-Generated Media (IPTC DigitalSourceType)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KI-generierte Medien (IPTC DigitalSourceType)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenido generado por IA (IPTC DigitalSourceType)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenu généré par IA (IPTC DigitalSourceType)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成メディア（IPTC DigitalSourceType）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 생성 미디어(IPTC DigitalSourceType)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成内容（IPTC DigitalSourceType）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 生成內容（IPTC DigitalSourceType）"
           }
         }
       }
@@ -603,6 +925,144 @@
         }
       }
     },
+    "CreateDate precedes DateTimeOriginal by more than a minute.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CreateDate liegt mehr als eine Minute vor DateTimeOriginal."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CreateDate es más de un minuto anterior a DateTimeOriginal."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CreateDate précède DateTimeOriginal de plus d’une minute."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作成日時（CreateDate）が撮影日時（DateTimeOriginal）より 1 分以上前です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "생성 날짜(CreateDate)가 촬영 날짜(DateTimeOriginal)보다 1분 넘게 이릅니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建时间（CreateDate）比拍摄时间（DateTimeOriginal）早了一分钟以上。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "建立時間（CreateDate）比拍攝時間（DateTimeOriginal）早了一分鐘以上。"
+          }
+        }
+      }
+    },
+    "Created by %@, last modified by %@.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erstellt von %1$@, zuletzt geändert von %2$@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Creado por %1$@ y modificado por última vez por %2$@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Créé par %1$@ et modifié en dernier par %2$@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ が作成し、%2$@ が最後に編集しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ 님이 작성하고 %2$@ 님이 마지막으로 수정했습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 %1$@ 创建，最后由 %2$@ 修改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 %1$@ 建立，最後由 %2$@ 修改。"
+          }
+        }
+      }
+    },
+    "Detected trainedAlgorithmicMedia assertion in file header.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Dateikopf enthält die Kennzeichnung trainedAlgorithmicMedia."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La cabecera del archivo contiene la declaración trainedAlgorithmicMedia."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’en-tête du fichier contient la déclaration trainedAlgorithmicMedia."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルヘッダに trainedAlgorithmicMedia の記述があります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일 헤더에서 trainedAlgorithmicMedia 선언을 찾았습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件头中有 trainedAlgorithmicMedia 声明。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檔頭含有 trainedAlgorithmicMedia 宣告。"
+          }
+        }
+      }
+    },
     "Earlier document versions": {
       "extractionState": "manual",
       "localizations": {
@@ -692,6 +1152,144 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "No se pudieron eliminar las versiones anteriores sin cambiar lo que muestra el documento, así que el archivo no se modificó."
+          }
+        }
+      }
+    },
+    "Embedded generation parameters found in %@.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Feld „%@“ enthält Generierungsparameter."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El campo «%@» contiene parámetros de generación."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le champ « %@ » contient des paramètres de génération."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ フィールドに生成パラメータが含まれています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 필드에 생성 매개변수가 포함되어 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 字段中含有生成参数。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 欄位含有生成參數。"
+          }
+        }
+      }
+    },
+    "Embedded node workflow JSON found in %@.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Feld „%@“ enthält einen Knoten-Workflow im JSON-Format."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El campo «%@» contiene un flujo de nodos en formato JSON."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le champ « %@ » contient un flux de travail par nœuds au format JSON."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ フィールドに JSON 形式のノードワークフローが含まれています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 필드에 JSON 형식의 노드 워크플로가 포함되어 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 字段中含有 JSON 格式的节点工作流。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 欄位含有 JSON 格式的節點工作流程。"
+          }
+        }
+      }
+    },
+    "Embedded thumbnail differs from main image": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eingebettetes Vorschaubild weicht vom Hauptbild ab"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La miniatura incrustada difiere de la imagen principal"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La vignette intégrée diffère de l’image principale"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "埋め込みサムネールと本画像が異なります"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내장 썸네일과 기본 이미지가 다름"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内嵌缩略图与主图不同"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "內嵌縮圖與主圖不同"
           }
         }
       }
@@ -883,6 +1481,52 @@
         }
       }
     },
+    "Last editor differs from original author": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zuletzt von einer anderen Person bearbeitet"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El último editor no es el autor original"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La dernière modification a été faite par une autre personne"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作成者と最終編集者が異なります"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "원래 작성자와 마지막 편집자가 다름"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最后编辑者与原作者不同"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最後編輯者與原作者不同"
+          }
+        }
+      }
+    },
     "Metadata matches": {
       "extractionState": "manual",
       "localizations": {
@@ -926,6 +1570,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "符合的中繼資料欄位"
+          }
+        }
+      }
+    },
+    "ModifyDate is earlier than CreateDate. The device clock may have changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ModifyDate liegt vor CreateDate. Möglicherweise wurde die Geräteuhr umgestellt."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ModifyDate es anterior a CreateDate. Es posible que se haya cambiado la hora del dispositivo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ModifyDate précède CreateDate. L’heure de l’appareil a peut-être changé."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "変更日時（ModifyDate）が作成日時（CreateDate）より前です。デバイスの時計が変更された可能性があります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수정 날짜(ModifyDate)가 생성 날짜(CreateDate)보다 이릅니다. 기기의 시간이 변경되었을 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改时间（ModifyDate）早于创建时间（CreateDate）。设备时钟可能调整过。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改時間（ModifyDate）早於建立時間（CreateDate）。裝置時鐘可能曾經調整。"
+          }
+        }
+      }
+    },
+    "ModifyDate precedes original capture DateTimeOriginal.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ModifyDate liegt vor dem Aufnahmezeitpunkt DateTimeOriginal."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ModifyDate es anterior a la fecha de captura DateTimeOriginal."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ModifyDate précède la date de prise de vue DateTimeOriginal."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "変更日時（ModifyDate）が撮影日時（DateTimeOriginal）より前です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수정 날짜(ModifyDate)가 촬영 날짜(DateTimeOriginal)보다 이릅니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改时间（ModifyDate）早于拍摄时间（DateTimeOriginal）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改時間（ModifyDate）早於拍攝時間（DateTimeOriginal）。"
           }
         }
       }
@@ -1117,6 +1853,52 @@
         }
       }
     },
+    "Processed with %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mit %@ bearbeitet"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Procesado con %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traitement avec %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ で編集"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에서 처리함"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 %@ 处理过"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 %@ 處理過"
+          }
+        }
+      }
+    },
     "Read-back results": {
       "extractionState": "manual",
       "localizations": {
@@ -1207,6 +1989,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "修訂與註解記錄"
+          }
+        }
+      }
+    },
+    "Recoverable edit history embedded": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bearbeitungsverlauf wiederherstellbar"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se puede recuperar el historial de edición"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Historique des modifications récupérable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集履歴を復元できます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "편집 기록을 복원할 수 있음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件中有可恢复的编辑记录"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檔案中有可復原的編輯記錄"
           }
         }
       }
@@ -1352,6 +2180,52 @@
         }
       }
     },
+    "Selectable text hidden under black box": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text unter schwarzem Balken auswählbar"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se puede seleccionar el texto bajo el recuadro negro"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le texte sous le rectangle noir reste sélectionnable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "黒塗りした箇所のテキストを選択できます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "검은색 상자 아래의 텍스트를 선택할 수 있음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "黑框下的文字仍可选中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "黑框下的文字仍可選取"
+          }
+        }
+      }
+    },
     "Sensitive values": {
       "extractionState": "manual",
       "localizations": {
@@ -1395,6 +2269,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "敏感資訊符合項目"
+          }
+        }
+      }
+    },
+    "The EXIF preview differs by up to %@ (aspect ratio difference %@). Cropping or retouching can cause this.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die EXIF-Vorschau weicht um bis zu %1$@ ab (Seitenverhältnis um %2$@). Das kann durch Zuschneiden oder Retuschieren entstehen."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La vista previa EXIF difiere hasta un %1$@ (diferencia de proporción de %2$@). Puede deberse a un recorte o retoque."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’écart avec l’aperçu EXIF atteint %1$@ (écart de proportions de %2$@). Un recadrage ou une retouche peut l’expliquer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EXIF プレビューとの差は最大 %1$@、縦横比の差は %2$@ です。トリミングやレタッチで差が生じることがあります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EXIF 미리보기와 최대 %1$@ 차이가 나며 가로세로 비율 차이는 %2$@입니다. 자르기나 보정으로 생길 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EXIF 预览图与主图的差异最大为 %1$@，宽高比相差 %2$@。裁剪或修图都可能造成这种差异。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EXIF 預覽圖與主圖的差異最大為 %1$@，寬高比相差 %2$@。裁切或修圖都可能造成這種差異。"
           }
         }
       }
@@ -1947,6 +2867,52 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "此檔案使用了不支援的內部結構。"
+          }
+        }
+      }
+    },
+    "Timestamp inconsistency detected": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeitstempel widersprechen sich"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las marcas de tiempo no concuerdan"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les horodatages sont incohérents"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日時の記録に矛盾があります"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "타임스탬프가 일치하지 않음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "时间记录不一致"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "時間記錄不一致"
           }
         }
       }

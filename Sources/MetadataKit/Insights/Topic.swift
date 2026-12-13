@@ -100,6 +100,6 @@ public enum Topic: String, CaseIterable, Identifiable, Sendable {
         "Aperture", "ISO", "FocalLength", "FocalLengthIn35mmFormat", "FOV", "Flash", "WhiteBalance", "ExposureProgram",
         "ExposureMode", "ExposureCompensation", "MeteringMode", "SceneCaptureType", "LightValue", "DigitalZoomRatio",
         "Orientation", "ImageSize", "Megapixels", "VideoFrameRate", "AudioChannels", "AudioSampleRate", "AvgBitrate",
-        "CompressorName", "Duration",
+        "CompressorName", "Duration", "RelativeAltitude", "GimbalPitchDegree",
     ]
 }
