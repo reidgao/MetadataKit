@@ -112,9 +112,7 @@ import Testing
 
     @Test func embeddedBinaryComesBackByteForByte() async throws {
         let url = Support.fixture("ExifTool.jpg")
-        let direct = Process()
-        direct.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        direct.arguments = [Support.exiftoolScript.path, "-b", "-ThumbnailImage", url.path]
+        let direct = Support.exiftoolCommand(["-b", "-ThumbnailImage", url.path])
         let pipe = Pipe()
         direct.standardOutput = pipe
         direct.standardError = FileHandle.nullDevice
@@ -129,9 +127,7 @@ import Testing
         let copy = try Support.copy(url.lastPathComponent)
         try FileManager.default.removeItem(at: copy)
         try FileManager.default.copyItem(at: url, to: copy)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        p.arguments = [Support.exiftoolScript.path, "-all=", "-overwrite_original", copy.path]
+        let p = Support.exiftoolCommand(["-all=", "-overwrite_original", copy.path])
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         try p.run()

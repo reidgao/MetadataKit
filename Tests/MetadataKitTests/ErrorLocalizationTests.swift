@@ -3,7 +3,7 @@ import Testing
 @testable import MetadataKit
 
 private let samples: [MetadataError] = [
-    .signedPDF, .encryptedPDF, .pdfCannotStore(group: "EXIF"), .noPlaceToStore(field: "Company"), .codePageLocked,
+    .signedPDF, .encryptedPDF, .pdfRemovalUnverifiable, .pdfCannotStore(group: "EXIF"), .noPlaceToStore(field: "Company"), .codePageLocked,
     .notEditable(field: "Title"), .invalidValue(field: "Pages"), .invalidDate(field: "Created"),
     .unencodable(field: "Title", codePage: 1252), .controlCharacter(field: "Title"), .structuredValue(field: "Keywords"),
     .invalidTagName("a b"), .formatCannotStore(fields: ["Artist"]), .exiftool("Warning: x"),
@@ -16,7 +16,7 @@ private let samples: [MetadataError] = [
 /// Fails to compile when a case is added, so `samples` has to be extended with it.
 private func covered(_ e: MetadataError) {
     switch e {
-    case .signedPDF, .encryptedPDF, .pdfCannotStore, .noPlaceToStore, .codePageLocked, .notEditable, .invalidValue,
+    case .signedPDF, .encryptedPDF, .pdfRemovalUnverifiable, .pdfCannotStore, .noPlaceToStore, .codePageLocked, .notEditable, .invalidValue,
          .invalidDate, .unencodable, .controlCharacter, .structuredValue, .invalidTagName, .formatCannotStore,
          .exiftool, .removeFailed, .writeFailed, .originalKept, .unsupportedCompression, .tooLarge,
          .unsupportedStructure, .malformed, .unreadable, .historyWouldChangeContent: break

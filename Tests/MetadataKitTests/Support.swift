@@ -9,6 +9,16 @@ enum Support {
 
     static let exiftool = ExifTool(script: exiftoolScript)
 
+    /// A one-off run of the package's ExifTool command line, isolated the same way as the library's own workers,
+    /// so neither the developer's `~/.ExifTool_config` nor a test that changes the environment affects it.
+    static func exiftoolCommand(_ arguments: [String]) -> Process {
+        let process = Process()
+        process.executableURL = ExifToolProcess.perl
+        process.arguments = [exiftoolScript.path, "-config", ""] + arguments
+        process.environment = ExifToolProcess.environment
+        return process
+    }
+
     static func fixture(_ name: String) -> URL {
         Bundle.module.resourceURL!.appendingPathComponent("Fixtures/\(name)")
     }

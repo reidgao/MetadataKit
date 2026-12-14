@@ -60,6 +60,12 @@ public actor ExifTool {
         }
     }
 
+    /// The version of the ExifTool this instance runs, as ExifTool reports it (for example "13.65").
+    public func version() async throws -> String {
+        let result = try await run(["-ver"])
+        return String(decoding: result.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// System tags are read natively (see FileAttributes), so ExifTool's copies are dropped.
     static let hiddenGroups: Set<String> = ["ExifTool", "SourceFile", "System"]
     static let trailingGroups: Set<String> = ["File", "Composite"]
@@ -348,7 +354,8 @@ public actor ExifTool {
     func writable(_ pairs: [String]) async throws -> Set<String> {
         let unknown = Array(Set(pairs.filter { writablePairs[$0] == nil }))
         if !unknown.isEmpty {
-            let check = "use Image::ExifTool; my $et = Image::ExifTool->new; for (@ARGV) { my ($n) = $et->SetNewValue($_); print \"$_\\n\" if $n }"
+            // `configFile = ''` must be set before the module loads, or it reads `.ExifTool_config`.
+            let check = "BEGIN { $Image::ExifTool::configFile = '' } use Image::ExifTool; my $et = Image::ExifTool->new; for (@ARGV) { my ($n) = $et->SetNewValue($_); print \"$_\\n\" if $n }"
             let lib = script.deletingLastPathComponent().appendingPathComponent("lib").path
             let result = try await perl(["-I", lib, "-e", check, "--"] + unknown)
             guard result.status == 0 else { throw MetadataError.exiftool(Self.problems(result.err).joined(separator: "\n")) }
@@ -521,8 +528,9 @@ public actor ExifTool {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global().async {
                 let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+                p.executableURL = ExifToolProcess.perl
                 p.arguments = args
+                p.environment = ExifToolProcess.environment
                 let out = Pipe(), err = Pipe()
                 p.standardOutput = out
                 p.standardError = err

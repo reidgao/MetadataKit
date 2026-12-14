@@ -20,6 +20,34 @@ final class ExifToolProcess: @unchecked Sendable {
     }
 
     private static let idleLifetime: TimeInterval = 30
+
+    /// The system Perl that runs ExifTool.
+    static let perl = URL(fileURLWithPath: "/usr/bin/perl")
+
+    /// The whole environment Perl runs with. Nothing is inherited, so `PERL5OPT`, `PERL5LIB`, `PERLLIB`,
+    /// `PERL5DB`, `EXIFTOOL_HOME` and the like cannot load code into ExifTool or change how it behaves.
+    /// `HOME` is an empty folder only root can write to, so no user configuration file can be found there.
+    /// `TZ` is the one value passed through: it is data, not code, and keeps local times consistent with
+    /// the calling process.
+    static let environment: [String: String] = {
+        var environment = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/var/empty",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        ]
+        if let zone = ProcessInfo.processInfo.environment["TZ"], !zone.isEmpty {
+            environment["TZ"] = zone
+        }
+        return environment
+    }()
+
+    /// Arguments of a long-lived worker. `-config ""` disables `.ExifTool_config` (in the home folder or next
+    /// to the script); the exiftool script honours it only as its very first argument.
+    static func workerArguments(script: URL) -> [String] {
+        [script.path, "-config", "", "-stay_open", "True", "-@", "-"]
+    }
+
     private static let newline = UInt8(ascii: "\n")
 
     private let script: URL
@@ -201,8 +229,9 @@ final class ExifToolProcess: @unchecked Sendable {
         stop()
         let process = Process()
         let input = Pipe(), output = Pipe(), errors = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        process.arguments = [script.path, "-stay_open", "True", "-@", "-"]
+        process.executableURL = Self.perl
+        process.arguments = Self.workerArguments(script: script)
+        process.environment = Self.environment
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors

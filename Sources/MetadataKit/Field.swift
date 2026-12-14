@@ -84,6 +84,8 @@ public struct Changes: Equatable, Sendable {
     }
 
     var hasFieldChanges: Bool { !edits.isEmpty || !deletions.isEmpty || !additions.isEmpty }
+    /// Deletes fields, or clears them by setting an empty value.
+    var removesValues: Bool { !deletions.isEmpty || edits.values.contains(where: \.isEmpty) }
     public var isEmpty: Bool { !hasFieldChanges && !removeHistory }
 
     /// Splits off the changes whose group satisfies `belongs`.

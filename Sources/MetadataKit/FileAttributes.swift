@@ -17,6 +17,8 @@ enum FileAttributes {
         var inode: ino_t
         var mode: mode_t
         var size: Int64
+        /// Only taken for regular files, the ones a write can be checked against.
+        var fingerprint: FileFingerprint?
     }
 
     static func times(_ url: URL, requireRegular: Bool = false) throws -> Times {
@@ -31,7 +33,8 @@ enum FileAttributes {
         }
         return Times(
             created: date(st.st_birthtimespec), modified: st.st_mtimespec, accessed: st.st_atimespec,
-            changed: st.st_ctimespec, device: st.st_dev, inode: st.st_ino, mode: st.st_mode, size: Int64(st.st_size))
+            changed: st.st_ctimespec, device: st.st_dev, inode: st.st_ino, mode: st.st_mode, size: Int64(st.st_size),
+            fingerprint: requireRegular ? FileFingerprint(url) : nil)
     }
 
     // MARK: Reading
@@ -113,33 +116,6 @@ enum FileAttributes {
 
     // MARK: Writing
 
-    private static func createBackupDirectory() throws -> URL {
-        let fm = FileManager.default
-        let token = UUID().uuidString
-        var roots: [URL] = []
-        if let custom = ProcessInfo.processInfo.environment["METADATA_BACKUP_DIR"], !custom.isEmpty {
-            roots.append(URL(fileURLWithPath: custom))
-        }
-        // Kept outside the purgeable temporary folder when writable so a crash mid-write never loses the original.
-        if let support = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true) {
-            roots.append(support.appendingPathComponent("Metadata/Backups"))
-        }
-        roots.append(fm.temporaryDirectory.appendingPathComponent("MetadataBackups"))
-
-        var lastError: Error?
-        for root in roots {
-            let dir = root.appendingPathComponent(token)
-            do {
-                try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                guard mkdir(dir.path, 0o700) == 0 else { throw posixError(dir) }
-                return dir
-            } catch {
-                lastError = error
-            }
-        }
-        throw lastError ?? MetadataError.unreadable(detail: "Unable to create safety backup directory.")
-    }
-
     struct SystemEdits {
         var created: Date?
         var modified: timespec?
@@ -170,18 +146,23 @@ enum FileAttributes {
         a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec
     }
 
+    /// Access records macOS adds when a file is opened do not count as a change (see `FileFingerprint`).
     static func verify(_ url: URL, original: Times, fd: Int32? = nil) throws {
         var st = stat()
         guard (fd.map { fstat($0, &st) } ?? lstat(url.path, &st)) == 0 else { throw posixError(url) }
-        guard st.st_dev == original.device, st.st_ino == original.inode, st.st_size == original.size,
-              sameTime(st.st_ctimespec, original.changed), sameTime(st.st_mtimespec, original.modified) else {
+        let current = fd.map { FileFingerprint(descriptor: $0) } ?? FileFingerprint(url)
+        guard let current, current == original.fingerprint else {
             throw MetadataError.writeFailed(file: url.lastPathComponent, code: ESTALE)
         }
     }
 
     /// Keep the same open descriptor across validation, write, attribute updates and rollback.
     /// No direct write is allowed when coordination failed or the original was changed during staging.
-    static func commit(_ url: URL, with source: URL?, original: Times, edits: SystemEdits) throws {
+    /// A journaled backup is flushed before the first write, so a crash mid-write is undone on the next
+    /// launch (see `CommitJournal`). `beforeWriting` runs once the journal is in place.
+    static func commit(_ url: URL, with source: URL?, original: Times, edits: SystemEdits,
+                       backupRoots: [URL] = CommitJournal.backupRoots(),
+                       beforeWriting: ((CommitJournal) throws -> Void)? = nil) throws {
         try Task.checkCancellation()
         var coordinatorError: NSError?
         var result: Result<Void, Error>?
@@ -191,23 +172,24 @@ enum FileAttributes {
                 guard fd >= 0 else { throw posixError(target) }
                 defer { close(fd) }
                 try verify(target, original: original, fd: fd)
-                let fm = FileManager.default
-                let backupDir = try createBackupDirectory()
-                var keep = false
-                defer { if !keep { try? fm.removeItem(at: backupDir) } }
-                let backup = backupDir.appendingPathComponent(target.lastPathComponent)
-                try fm.copyItem(at: target, to: backup)
-                let copy = try times(backup, requireRegular: true)
-                guard copy.size == original.size else { throw MetadataError.unreadable(detail: "Incomplete backup") }
                 var saved: [String: [UInt8]] = [:]
                 if !edits.removals.isEmpty {
                     for name in try xattrNames(target.path) where edits.removals.contains(name) {
                         saved[name] = try xattrValue(target.path, name)
                     }
                 }
+                let newSize = try source.map { try times($0, requireRegular: true).size } ?? original.size
+                let journal = try CommitJournal.begin(
+                    target: target, original: original, intendedModified: edits.modified ?? original.modified,
+                    removing: saved.keys.sorted(), newSize: newSize, roots: backupRoots)
+                var keep = false
+                // A failed rollback leaves the journal for recovery on the next launch.
+                defer { if keep { journal.release() } else { journal.finish() } }
+                let backup = journal.backupURL
                 try verify(target, original: original)
                 try verify(target, original: original, fd: fd)
                 try Task.checkCancellation()
+                try beforeWriting?(journal)
                 var removed = Set<String>()
                 do {
                     if let source { try copyContents(of: source, into: fd, url: target) }
@@ -225,6 +207,7 @@ enum FileAttributes {
                     guard lstat(target.path, &st) == 0, st.st_dev == original.device, st.st_ino == original.inode else {
                         throw MetadataError.writeFailed(file: target.lastPathComponent, code: ESTALE)
                     }
+                    guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(target) }
                 } catch let writeError {
                     do {
                         if source != nil { try copyContents(of: backup, into: fd, url: target) }
@@ -234,6 +217,7 @@ enum FileAttributes {
                             }) == 0 else { throw posixError(target) }
                         }
                         try restoreTimes(fd, url: target, original: original, edits: SystemEdits())
+                        guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(target) }
                     } catch {
                         keep = true
                         throw MetadataError.originalKept(path: backup.path, reason: writeError.localizedDescription)
@@ -247,7 +231,7 @@ enum FileAttributes {
         throw MetadataError.writeFailed(file: url.lastPathComponent, code: EIO)
     }
 
-    private static func restoreTimes(_ fd: Int32, url: URL, original: Times, edits: SystemEdits) throws {
+    static func restoreTimes(_ fd: Int32, url: URL, original: Times, edits: SystemEdits) throws {
         let modified = edits.modified ?? original.modified
         let accessed = edits.accessed ?? original.accessed
         let created = edits.created ?? original.created
@@ -268,7 +252,7 @@ enum FileAttributes {
         }
     }
 
-    private static func copyContents(of source: URL, into fd: Int32, url: URL) throws {
+    static func copyContents(of source: URL, into fd: Int32, url: URL) throws {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
         let expected = try times(source, requireRegular: true).size

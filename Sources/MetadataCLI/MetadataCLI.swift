@@ -23,6 +23,8 @@ struct MetadataCLI {
         case invalidPreset(String)
         case invalidSeconds(String)
         case invalidOutputPath(String)
+        case unusableExifTool(String, String)
+        case unsupportedExifTool(String, String)
 
         var errorDescription: String? {
             switch self {
@@ -32,6 +34,10 @@ struct MetadataCLI {
             case .invalidPreset(let value): "Unknown preset '\(value)'. Expected one of: social, legal, studio, all."
             case .invalidSeconds(let value): "Invalid --seconds value '\(value)'. Expected a finite signed number (e.g. 3600 or -1800)."
             case .invalidOutputPath(let path): "Invalid output path: \(path)"
+            case .unusableExifTool(let path, let reason): "Could not run ExifTool at \(path): \(reason)"
+            case .unsupportedExifTool(let path, let version):
+                "ExifTool \(version) at \(path) is not supported. Version "
+                    + "\(ExifToolDiscovery.minimumVersion.major).\(ExifToolDiscovery.minimumVersion.minor) or later is required."
             }
         }
     }
@@ -53,8 +59,10 @@ struct MetadataCLI {
             break
         }
 
-        let exiftool = ExifTool(script: locateExifTool())
+        // Put back any original a crash interrupted mid-save before touching files.
+        CommitJournal.recoverInterrupted()
         do {
+            let exiftool = try await prepareExifTool()
             let tail = Array(args.dropFirst())
             switch cmd {
             case "audit":
@@ -98,26 +106,31 @@ struct MetadataCLI {
         return url.resolvingSymlinksInPath()
     }
 
-    private static func locateExifTool() -> URL {
-        let fm = FileManager.default
-        if let env = ProcessInfo.processInfo.environment["METADATA_EXIFTOOL"], !env.isEmpty {
-            return URL(fileURLWithPath: env)
+    /// The ExifTool to run. The bundled copy is used as is. Any other is announced on standard error with its
+    /// path and version, and refused when older than the supported minimum.
+    private static func prepareExifTool() async throws -> ExifTool {
+        let found = ExifToolDiscovery.choose(
+            environment: ProcessInfo.processInfo.environment,
+            executable: resolvedExecutableURL()
+        ) { FileManager.default.isExecutableFile(atPath: $0.path) }
+        guard let choice = found else {
+            // Commands that read files natively (Office, PDF) still work; ExifTool reports its absence when needed.
+            return ExifTool(script: URL(fileURLWithPath: ExifToolDiscovery.homebrewPath))
         }
-        let execDir = resolvedExecutableURL().deletingLastPathComponent()
-        let contentsDir = execDir.deletingLastPathComponent()
-        let candidates: [URL] = [
-            // Bundled inside <Any>.app/Contents/Resources/exiftool/exiftool
-            contentsDir.appendingPathComponent("Resources/exiftool/exiftool"),
-            // Adjacent to standalone CLI binary
-            execDir.appendingPathComponent("exiftool/exiftool"),
-            execDir.appendingPathComponent("Vendor/exiftool/exiftool"),
-            URL(fileURLWithPath: "/opt/homebrew/bin/exiftool"),
-            URL(fileURLWithPath: "/usr/local/bin/exiftool"),
-        ]
-        for candidate in candidates where fm.isExecutableFile(atPath: candidate.path) {
-            return candidate
+        let exiftool = ExifTool(script: choice.script)
+        guard choice.needsVerification else { return exiftool }
+
+        let version: String
+        do {
+            version = try await exiftool.version()
+        } catch {
+            throw CLIError.unusableExifTool(choice.script.path, error.localizedDescription)
         }
-        return URL(fileURLWithPath: "/opt/homebrew/bin/exiftool")
+        fputs(ExifToolDiscovery.notice(for: choice, version: version) + "\n", stderr)
+        guard ExifToolDiscovery.isSupported(version: version) else {
+            throw CLIError.unsupportedExifTool(choice.script.path, version)
+        }
+        return exiftool
     }
 
     private static func parse(

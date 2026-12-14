@@ -79,6 +79,7 @@ public struct RemoteModel: Sendable {
     public let model: String
     /// The calling app's name, which OpenRouter shows in its usage records.
     public let appName: String?
+    public let sharing: RemoteSharing
     let session: URLSession
 
     public static func permits(_ url: URL) -> Bool {
@@ -89,12 +90,14 @@ public struct RemoteModel: Sendable {
             || (parts.scheme?.lowercased() == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host))
     }
 
-    public init(provider: AIProvider, baseURL: URL, apiKey: String, model: String, appName: String? = nil, session: URLSession = .shared) {
+    public init(provider: AIProvider, baseURL: URL, apiKey: String, model: String, appName: String? = nil, sharing: RemoteSharing = .standard,
+                session: URLSession = .shared) {
         self.provider = provider
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
         self.appName = appName
+        self.sharing = sharing
         self.session = session
     }
 }

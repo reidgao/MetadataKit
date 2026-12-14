@@ -8,6 +8,8 @@ import Foundation
 public enum MetadataError: LocalizedError, Equatable {
     case signedPDF
     case encryptedPDF
+    /// Removing from this PDF would leave earlier copies of the values in the file, so nothing was written.
+    case pdfRemovalUnverifiable
     /// PDF files have no place for tags of this group (EXIF, IPTC…).
     case pdfCannotStore(group: String)
     /// The Office document lacks the property stream this field would live in.
@@ -83,6 +85,8 @@ public enum MetadataError: LocalizedError, Equatable {
         switch self {
         case .signedPDF: "This PDF is digitally signed. Changing it would break the signature."
         case .encryptedPDF: "This PDF is encrypted. Save an unencrypted copy to edit its metadata."
+        case .pdfRemovalUnverifiable:
+            "Metadata couldn’t be removed from this PDF without leaving earlier copies in the file, so the file was left as it was."
         case .pdfCannotStore(let group): "PDF files can’t store \(group) tags."
         case .noPlaceToStore(let field): "This document has no place to store \(field)."
         case .codePageLocked: "CodePage can’t be changed without re-encoding the document."

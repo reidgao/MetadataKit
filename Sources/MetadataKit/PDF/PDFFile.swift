@@ -18,18 +18,40 @@ struct PDFFile {
         var stream: Range<Int>?
     }
 
+    /// A stored copy of an object: a plain object, or an entry inside one copy of an object stream.
+    struct StoredCopy {
+        /// The plain object, or the copy of the object stream that holds the entry.
+        var object: Object
+        /// Where the entry sits in the decoded object stream; nil for a plain object.
+        var packed: Range<Int>?
+        var value: PDFValue
+        /// `object` is the copy the latest revision uses (for a packed entry: the current copy of its stream).
+        var isCurrent: Bool
+    }
+
     private final class ParseBudget {
         var bytesLeft = 256 << 20
         var parsing = Set<Int>()
+        /// Cross-reference entries still allowed across every section, so a few KB of compressed
+        /// cross-reference streams cannot expand into hundreds of millions of entries.
+        var entriesLeft = PDFFile.maximumXRefEntries
+
+        func spendEntry() throws {
+            guard entriesLeft > 0 else { throw MetadataError.tooLarge(detail: "PDF cross-reference entries") }
+            entriesLeft -= 1
+        }
     }
     private let budget = ParseBudget()
     private static let maximumObjects = 2_000_000
+    /// Every object listed twice (a hybrid table plus its stream) at the largest supported size.
+    static let maximumXRefEntries = 2 * maximumObjects
     let bytes: [UInt8]
     /// Offsets in the cross-reference data are relative to the `%PDF` header.
     let base: Int
     private(set) var xref: [Int: XRef] = [:]
-    /// Every location each object had, newest revision first (older ones are superseded copies).
-    private(set) var history: [Int: [XRef]] = [:]
+    /// Locations that later revisions superseded, sorted by object number, newest revision first.
+    /// Kept flat (no per-object arrays) so its size stays proportional to the entries read.
+    private var superseded: [(num: Int, entry: XRef)] = []
     /// The trailer of every revision, newest first.
     private(set) var trailers: [PDFDict] = []
     private(set) var trailer = PDFDict()
@@ -59,8 +81,11 @@ struct PDFFile {
             }
             let section = try readSection(at: base + off)
             for (num, entry) in section.entries {
-                if xref[num] == nil { xref[num] = entry }
-                history[num, default: []].append(entry)
+                if xref[num] == nil {
+                    xref[num] = entry
+                } else if entry != .free {
+                    superseded.append((num, entry))
+                }
             }
             trailers.append(section.trailer)
             if latest {
@@ -70,6 +95,9 @@ struct PDFFile {
             }
             offset = section.trailer["Prev"]?.int
         }
+        superseded = superseded.enumerated()
+            .sorted { ($0.element.num, $0.offset) < ($1.element.num, $1.offset) }
+            .map(\.element)
         guard (0...Self.maximumObjects).contains(size) else { throw MetadataError.tooLarge(detail: "PDF object index") }
         guard trailer["Root"]?.ref != nil else { throw MetadataError.malformed(detail: "PDF has no document catalog") }
     }
@@ -87,6 +115,57 @@ struct PDFFile {
     var size: Int { trailer["Size"]?.int ?? ((xref.keys.max() ?? 0) + 1) }
 
     // MARK: Objects
+
+    /// Every location `num` had, the current one first, then those older revisions superseded.
+    func history(of num: Int) -> [XRef] {
+        var low = 0, high = superseded.count
+        while low < high {
+            let mid = (low + high) / 2
+            if superseded[mid].num < num { low = mid + 1 } else { high = mid }
+        }
+        let older = superseded[low...].prefix { $0.num == num }.map(\.entry)
+        return (xref[num].map { [$0] } ?? []) + older
+    }
+
+    /// Every copy of `num` the file still stores: plain copies, and entries in every stored copy of
+    /// the object streams that held it. Copies that cannot be parsed any more are skipped.
+    func storedCopies(of num: Int) throws -> [StoredCopy] {
+        var copies: [StoredCopy] = []
+        var seen = Set<Int>()
+        for entry in history(of: num) {
+            switch entry {
+            case .offset(let off, _):
+                guard seen.insert(off).inserted, off >= 0, off < bytes.count - base,
+                      let obj = try? parseObject(at: base + off), obj.num == num else { continue }
+                copies.append(StoredCopy(object: obj, packed: nil, value: obj.value, isCurrent: xref[num] == entry))
+            case .compressed(let stream, _):
+                for case .offset(let off, _) in history(of: stream) where seen.insert(off).inserted {
+                    guard off >= 0, off < bytes.count - base, let stm = try? parseObject(at: base + off), stm.num == stream,
+                          let located = try readableEntry(num, inStream: stm) else { continue }
+                    var p = PDFParser(located.data, at: located.range.lowerBound)
+                    guard let value = try? p.value() else { continue }
+                    // Readers find the stream by offset, so the copy at the current offset is the one in use.
+                    var isCurrent = false
+                    if case .offset(let current, _)? = xref[stream] { isCurrent = current == off }
+                    copies.append(StoredCopy(object: stm, packed: located.range, value: value, isCurrent: isCurrent))
+                }
+            case .free:
+                continue
+            }
+        }
+        return copies
+    }
+
+    /// An entry of a stored object stream copy, or nil when that copy is damaged. Running out of the
+    /// decoding budget or being cancelled is not damage: those stop the caller instead of hiding a copy.
+    private func readableEntry(_ num: Int, inStream stm: Object) throws -> (stream: Object, data: [UInt8], range: Range<Int>)? {
+        do {
+            return try objectStreamEntry(num, inStream: stm)
+        } catch let error as MetadataError {
+            if case .tooLarge = error { throw error }
+            return nil
+        }
+    }
 
     func object(_ num: Int) throws -> Object? {
         guard case .offset(let off, let gen) = xref[num] else { return nil }
@@ -111,7 +190,13 @@ struct PDFFile {
 
     /// The decoded data of object stream `stream` and the byte range object `num` occupies in it.
     func objectStreamEntry(_ num: Int, in stream: Int) throws -> (stream: Object, data: [UInt8], range: Range<Int>)? {
-        guard let stm = try object(stream), let range = stm.stream, let dict = stm.value.dict,
+        guard let stm = try object(stream) else { return nil }
+        return try objectStreamEntry(num, inStream: stm)
+    }
+
+    /// The same, in one particular stored copy of an object stream.
+    func objectStreamEntry(_ num: Int, inStream stm: Object) throws -> (stream: Object, data: [UInt8], range: Range<Int>)? {
+        guard let range = stm.stream, let dict = stm.value.dict,
               let n = dict["N"]?.int, let first = dict["First"]?.int, n >= 0, first >= 0, n < 10_000_000 else { return nil }
         let data = try decode(Array(bytes[range]), dict: dict)
         var p = PDFParser(data)
@@ -195,7 +280,7 @@ struct PDFFile {
             budget.bytesLeft -= out.count
             if k < parms.count, let p = try resolve(parms[k])?.dict, let predictor = p["Predictor"]?.int, predictor > 1 {
                 let columns = p["Columns"]?.int ?? 1, colors = p["Colors"]?.int ?? 1, bits = p["BitsPerComponent"]?.int ?? 8
-                guard predictor >= 10, (1...out.count + 1).contains(columns), (1...4).contains(colors), [1, 2, 4, 8, 16].contains(bits) else {
+                guard predictor >= 10, (1...max(1, out.count)).contains(columns), (1...4).contains(colors), [1, 2, 4, 8, 16].contains(bits) else {
                     throw MetadataError.unsupportedCompression(detail: "PDF predictor")
                 }
                 out = try Inflate.unpredict(out, columns: columns, colors: colors, bits: bits)
@@ -228,6 +313,7 @@ struct PDFFile {
                         throw MetadataError.malformed(detail: "Corrupt PDF cross-reference table")
                     }
                     guard off >= 0, off < Int.max - base, gen >= 0 else { throw MetadataError.malformed(detail: "PDF offset") }
+                    try budget.spendEntry()
                     entries[start + k] = kind == "n" ? .offset(off, gen: gen) : .free
                 }
             }
@@ -250,6 +336,7 @@ struct PDFFile {
         guard let dict = obj.value.dict, case .name("XRef")? = dict["Type"], let range = obj.stream else {
             throw MetadataError.malformed(detail: "Corrupt PDF cross-reference stream")
         }
+        guard (0...Self.maximumObjects).contains(dict["Size"]?.int ?? 0) else { throw MetadataError.tooLarge(detail: "PDF object index") }
         let data = try decode(Array(bytes[range]), dict: dict)
         guard case .array(let w)? = dict["W"], w.count == 3 else { throw MetadataError.malformed(detail: "Corrupt PDF cross-reference stream") }
         let widths = w.map { $0.int ?? 0 }
@@ -267,6 +354,8 @@ struct PDFFile {
             return v
         }
 
+        // Every row is one byte at the least, so check what the data could hold before building entries.
+        guard data.count / rowSize <= budget.entriesLeft else { throw MetadataError.tooLarge(detail: "PDF cross-reference entries") }
         var entries: [Int: XRef] = [:]
         var row = 0
         for pair in stride(from: 0, to: index.count - 1, by: 2) {
@@ -277,6 +366,7 @@ struct PDFFile {
                 let type = field(row, 0) ?? 1
                 let a = field(row, 1) ?? 0, c = field(row, 2) ?? 0
                 guard a >= 0, a < Int.max - base, c >= 0 else { throw MetadataError.malformed(detail: "PDF offset") }
+                try budget.spendEntry()
                 switch type {
                 case 1: entries[index[pair] + k] = .offset(a, gen: c)
                 case 2: entries[index[pair] + k] = .compressed(stream: a, index: c)

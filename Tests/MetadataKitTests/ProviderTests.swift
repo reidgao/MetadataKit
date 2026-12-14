@@ -191,8 +191,11 @@ private func json(_ data: Data) -> [String: Any] { (try? JSONSerialization.jsonO
             return (200, String(decoding: body, as: UTF8.self))
         }
         let sections = [FieldSection(title: "XMP", fields: [Field(id: FieldID(group: "XMP", name: "Creator"), value: "Jane Roe", isEditable: true, isDeletable: true)])]
+        // Names reach a provider only when the person includes them.
+        let remote = RemoteModel(provider: .openAI, baseURL: URL(string: "https://reading.test/v1")!, apiKey: "sk-test", model: "test-model",
+                                 sharing: RemoteSharing(includesPeople: true), session: Stub.session)
         var last = Overview()
-        for try await partial in Explainer.overview(fileName: "a.jpg", sections: sections, engine: .remote(Self.model(.openAI, host: "reading.test")),
+        for try await partial in Explainer.overview(fileName: "a.jpg", sections: sections, engine: .remote(remote),
                                                     locale: Locale(identifier: "en"), namer: \.label) {
             last = partial
         }

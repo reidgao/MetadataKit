@@ -405,10 +405,14 @@ enum Inflate {
     }
 
     /// Reverses PNG row predictors (DecodeParms /Predictor 10–15).
+    /// The row size comes from the file, so it is checked against the data before anything is allocated.
     static func unpredict(_ data: [UInt8], columns: Int, colors: Int, bits: Int) throws -> [UInt8] {
         let bpp = max(1, colors * bits / 8)
-        let row = (columns * colors * bits + 7) / 8
-        guard row > 0 else { return data }
+        let (bitsPerRow, overflow) = columns.multipliedReportingOverflow(by: colors * bits)
+        guard columns > 0, colors > 0, bits > 0, !overflow else { throw MetadataError.unsupportedCompression(detail: "PDF predictor") }
+        guard !data.isEmpty else { return [] }
+        let row = bitsPerRow / 8 + (bitsPerRow % 8 == 0 ? 0 : 1)
+        guard row < data.count else { throw MetadataError.unsupportedCompression(detail: "PDF predictor row larger than its data") }
         var out: [UInt8] = []
         var prev = [UInt8](repeating: 0, count: row)
         var p = 0

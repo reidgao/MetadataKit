@@ -16,6 +16,9 @@ struct PropertySet {
 
     enum Kind { case string, int, real, bool, date, duration }
 
+    /// Most property sets hold a few dozen properties; anything past this is treated as damaged.
+    static let maxProperties = 4096
+
     private static let epochOffset = 11_644_473_600.0
     private static let userDefined: [UInt8] = [
         0x05, 0xD5, 0xCD, 0xD5, 0x9C, 0x2E, 0x1B, 0x10, 0x93, 0x97, 0x08, 0x00, 0x2B, 0x2C, 0xF9, 0xAE,
@@ -37,19 +40,31 @@ struct PropertySet {
             let base = bytes.u32(28 + 20 * k + 16)
             let size = bytes.u32(base)
             let n = bytes.u32(base + 4)
-            guard base + size <= bytes.count, size >= 8 + 8 * n else { throw MetadataError.malformed(detail: "Corrupt property set") }
-            let entries = (0..<n).map { (id: bytes.u32(base + 8 + 8 * $0), offset: bytes.u32(base + 12 + 8 * $0)) }
-            let offsets = entries.map(\.offset).sorted()
-            var props: [Property] = []
-            for e in entries {
-                let next = offsets.first { $0 > e.offset } ?? size
-                guard e.offset < next, next <= size else { throw MetadataError.malformed(detail: "Corrupt property set") }
-                props.append(Property(id: e.id, raw: bytes.slice(base + e.offset, next - e.offset)))
+            guard n <= Self.maxProperties, base + size <= bytes.count, size >= 8 + 8 * n else {
+                throw MetadataError.malformed(detail: "Corrupt property set")
             }
+            let entries = (0..<n).map { (id: bytes.u32(base + 8 + 8 * $0), offset: bytes.u32(base + 12 + 8 * $0)) }
+            let lengths = try Self.valueLengths(entries.map(\.offset), tableEnd: 8 + 8 * n, size: size)
+            let props = zip(entries, lengths).map { e, length in Property(id: e.id, raw: bytes.slice(base + e.offset, length)) }
             sections.append(Section(fmtid: fmtid, properties: props))
             end = max(end, base + size)
         }
         trailing = Array(bytes.dropFirst(end))
+    }
+
+    /// The byte length of each value, in table order: from its offset to the next offset (or the end of
+    /// the section). Values must lie after the table and must not share an offset, so together they
+    /// never copy more than the section holds.
+    private static func valueLengths(_ offsets: [Int], tableEnd: Int, size: Int) throws -> [Int] {
+        let order = offsets.indices.sorted { offsets[$0] < offsets[$1] }
+        var lengths = [Int](repeating: 0, count: offsets.count)
+        for (rank, index) in order.enumerated() {
+            let start = offsets[index]
+            let end = rank + 1 < order.count ? offsets[order[rank + 1]] : size
+            guard start >= tableEnd, start < end else { throw MetadataError.malformed(detail: "Corrupt property set") }
+            lengths[index] = end - start
+        }
+        return lengths
     }
 
     // MARK: Reading

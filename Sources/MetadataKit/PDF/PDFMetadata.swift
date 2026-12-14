@@ -133,30 +133,75 @@ enum PDFMetadata {
             return Array(old.prefix(lead)) + body + [UInt8](repeating: 0x20, count: room) + Array(old.suffix(trail))
         }
 
-        func blank(_ obj: PDFFile.Object, with filler: String) {
-            if let region = fit(Array(filler.utf8), into: obj.body) { out.replaceSubrange(obj.body, with: region) }
+        /// Replaces an object's value (and stream data) with an empty value of the same kind.
+        /// Throws when that cannot be done, so a value meant to be gone is never kept silently.
+        func blank(_ obj: PDFFile.Object) throws {
+            let filler: String
+            switch obj.value {
+            case .dict: filler = "<<>>"
+            case .array: filler = "[]"
+            case .string: filler = "()"
+            case .number: filler = "0"
+            case .name: filler = "/"
+            case .ref: filler = "null"
+            case .null, .bool: return
+            }
+            guard let region = fit(Array(filler.utf8), into: obj.body) else {
+                throw MetadataError.unsupportedStructure(detail: "PDF object \(obj.num) cannot be cleared")
+            }
+            out.replaceSubrange(obj.body, with: region)
         }
 
-        /// Blanks copies of `num` that earlier revisions still contain (and the current one if `all`).
-        func blankHistory(_ num: Int, all: Bool) {
-            for entry in doc.history[num] ?? [] {
-                guard case .offset(let off, _) = entry, all || entry != doc.xref[num],
-                      let obj = try? doc.parseObject(at: doc.base + off), obj.num == num else { continue }
-                blank(obj, with: "<<>>")
+        /// Blanks every copy of `num` that earlier revisions still store (and the current one if `all`),
+        /// including copies inside object streams. Entries in the current copy of an object stream are
+        /// cleared when that stream is rewritten; a superseded copy of an object stream only serves
+        /// older revisions, so it is blanked as a whole. Returns the values of the copies it clears.
+        @discardableResult
+        func blankHistory(_ num: Int, all: Bool) throws -> [PDFValue] {
+            var cleared: [PDFValue] = []
+            for copy in try doc.storedCopies(of: num) {
+                guard copy.packed != nil, copy.isCurrent else {
+                    if all || !copy.isCurrent {
+                        try blank(copy.object)
+                        cleared.append(copy.value)
+                    }
+                    continue
+                }
+                var readHere = false
+                if case .compressed(let stream, _)? = doc.xref[num], stream == copy.object.num { readHere = true }
+                if all || !readHere {
+                    streamRemovals[copy.object.num, default: []].insert(num)
+                    cleared.append(copy.value)
+                }
             }
+            return cleared
+        }
+
+        /// The objects that the values refer to.
+        func references(in values: [PDFValue]) -> [Int] {
+            var nums: [Int] = []
+            for value in values { PDFCompactor.collect(value, into: &nums) }
+            return nums
+        }
+
+        /// Whether no current object of that number would lose anything when all its copies are blanked:
+        /// it is gone from the latest revision, or it is (still) a dictionary that `stale` recognises.
+        func isStale(_ num: Int, _ stale: (PDFDict) -> Bool) -> Bool {
+            guard let value = try? doc.value(num) else { return true }
+            return value.dict.map(stale) ?? false
         }
 
         /// Rebuild each affected stream once, even when it holds both the Info dictionary
         /// and indirect strings removed by the same edit. No other object offsets change.
         func blankCompressed(_ numbers: Set<Int>, in stream: Int) throws {
-            guard let first = numbers.first, let located = try doc.objectStreamEntry(first, in: stream),
+            guard let first = numbers.min(), let located = try doc.objectStreamEntry(first, in: stream),
                   let dict = located.stream.value.dict else { throw MetadataError.malformed(detail: "Invalid object stream") }
             var data = located.data
             for num in numbers {
                 guard let item = try doc.objectStreamEntry(num, in: stream), item.range.count >= 2 else {
                     throw MetadataError.unsupportedStructure(detail: "Compressed value cannot be cleared")
                 }
-                let filler = Array((num == doc.trailer["Info"]?.ref?.num ? "<<>>" : "()").utf8)
+                let filler = emptyValue(like: data[item.range])
                 guard item.range.count >= filler.count else { throw MetadataError.unsupportedStructure(detail: "Compressed object size") }
                 data.replaceSubrange(item.range, with: filler + [UInt8](repeating: 0x20, count: item.range.count - filler.count))
             }
@@ -167,7 +212,7 @@ enum PDFMetadata {
                 (Array("/Length".utf8), Array("\(compressed.count)".utf8)),
             ]
             appended.append((stream, located.stream.gen, PDFWriter.dictionary(items) + Array("\nstream\n".utf8) + compressed + Array("\nendstream".utf8)))
-            blank(located.stream, with: "<<>>")
+            try blank(located.stream)
         }
 
         // Info dictionary
@@ -218,13 +263,13 @@ enum PDFMetadata {
                     out.replaceSubrange(obj.body, with: region)
                 } else {
                     appended.append((obj.num, obj.gen, dict))
-                    blank(obj, with: "<<>>")
+                    try blank(obj)
                 }
-                blankHistory(obj.num, all: false)
+                dropped += references(in: try blankHistory(obj.num, all: false))
             } else if let r = infoRef {
                 appended.append((r.num, r.gen, dict))
                 if case .compressed(let stream, _)? = doc.xref[r.num] { streamRemovals[stream, default: []].insert(r.num) }
-                blankHistory(r.num, all: false)
+                dropped += references(in: try blankHistory(r.num, all: false))
             } else if !entries.isEmpty || spliceSource != nil {
                 appended.append((nextNum, 0, dict))
                 trailerOverrides.append(("Info", Array("\(nextNum) 0 R".utf8)))
@@ -234,34 +279,36 @@ enum PDFMetadata {
                 }
             }
 
-            // Info dictionaries that only older revisions point to.
+            // Info dictionaries that only older revisions point to. If the number now holds something
+            // else (a typed dictionary), only its superseded copies go.
             let current = infoRef?.num
+            let rootNum = doc.trailer["Root"]?.ref?.num
+            for old in Set(doc.trailers.dropFirst().compactMap { $0["Info"]?.ref?.num }).sorted()
+            where old != current && old != rootNum {
+                dropped += references(in: try blankHistory(old, all: isStale(old) { $0["Type"] == nil }))
+            }
+            // Info dictionaries that older trailers hold directly.
             for t in doc.trailers.dropFirst() {
-                guard let old = t["Info"]?.ref?.num, old != current, old != doc.trailer["Root"]?.ref?.num,
-                      let v = try? doc.value(old), let d = v.dict, d["Type"] == nil else { continue }
-                blankHistory(old, all: true)
+                guard case .dict(let direct)? = t["Info"] else { continue }
+                guard let region = fit(Array("<<>>".utf8), into: direct.range) else {
+                    throw MetadataError.unsupportedStructure(detail: "PDF Info dictionary cannot be cleared")
+                }
+                out.replaceSubrange(direct.range, with: region)
+                dropped += references(in: [.dict(direct)])
             }
 
-            // Follow the live object graph (including compressed objects), not textual "N G R"
-            // matches. Retain shared strings still used in the document or another Info field.
-            if !dropped.isEmpty {
+            // Indirect values the removed entries and every cleared Info copy used. Follow the live object
+            // graph (including compressed objects), not textual "N G R" matches: values still used in the
+            // document or another Info field keep their current copy and lose only older ones.
+            let former = Set(dropped).subtracting([current, rootNum].compactMap { $0 })
+            if !former.isEmpty {
                 var roots: [Int] = []
                 for item in doc.trailer.entries where item.key != "Info" { PDFCompactor.collect(item.value, into: &roots) }
                 for entry in entries { PDFCompactor.collect(entry.value, into: &roots) }
                 let live = try PDFCompactor.reachable(from: roots, in: doc)
-                for num in Set(dropped).subtracting(live) where num != current {
-                    if case .compressed(let stream, _)? = doc.xref[num] {
-                        streamRemovals[stream, default: []].insert(num)
-                    } else if let object = try doc.object(num), object.stream == nil {
-                        guard let region = fit(Array("()".utf8), into: object.body) else {
-                            throw MetadataError.unsupportedStructure(detail: "Indirect value cannot be cleared")
-                        }
-                        out.replaceSubrange(object.body, with: region)
-                    }
+                for num in former.sorted() {
+                    try blankHistory(num, all: !live.contains(num))
                 }
-            }
-            for (stream, numbers) in streamRemovals.sorted(by: { $0.key < $1.key }) {
-                try blankCompressed(numbers, in: stream)
             }
         }
 
@@ -277,9 +324,9 @@ enum PDFMetadata {
                     out.replaceSubrange(data, with: fitted)
                 } else {
                     appended.append((meta.num, meta.gen, streamBody(content)))
-                    blank(meta, with: "<<>>")
+                    try blank(meta)
                 }
-                blankHistory(meta.num, all: false)
+                try blankHistory(meta.num, all: false)
             } else if !packet.isEmpty {
                 let num = nextNum
                 nextNum += 1
@@ -293,12 +340,36 @@ enum PDFMetadata {
                     appended.append((rootRef.num, rootRef.gen, rootBytes))
                 }
             }
+
+            // XMP packets that only older catalogs point to.
+            let currentMeta = root["Metadata"]?.ref?.num
+            var older = Set<Int>()
+            for catalog in Set(doc.trailers.compactMap { $0["Root"]?.ref?.num }) {
+                for copy in try doc.storedCopies(of: catalog) {
+                    if let m = copy.value.dict?["Metadata"]?.ref?.num, m != currentMeta, m != rootRef.num { older.insert(m) }
+                }
+            }
+            for m in older.sorted() {
+                try blankHistory(m, all: isStale(m) { $0["Type"] == .name("Metadata") })
+            }
+        }
+
+        for (stream, numbers) in streamRemovals.sorted(by: { $0.key < $1.key }) {
+            try blankCompressed(numbers, in: stream)
         }
 
         if !appended.isEmpty {
             try appendUpdate(&out, doc: doc, objects: appended, trailerOverrides: trailerOverrides, size: max(nextNum, doc.size))
         }
         return out
+    }
+
+    /// An empty value of the same kind as the serialized `value`, for clearing it inside an object stream.
+    private static func emptyValue(like value: ArraySlice<UInt8>) -> [UInt8] {
+        let text = value.drop(while: PDFParser.isWhite)
+        if text.starts(with: Array("<<".utf8)) { return Array("<<>>".utf8) }
+        if text.first == 0x5B { return Array("[]".utf8) }
+        return Array("()".utf8)
     }
 
     private static func infoValue(_ text: String, key: String, old: PDFValue?) throws -> PDFValue {

@@ -35,14 +35,14 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
         public let details: [Detail]
         public let history: ChangeHistory?
         public let fakeRedactions: [FakeRedactionFinding]
-        fileprivate let stamp: Stamp
+        fileprivate let stamp: FileFingerprint
 
         public var hasRisks: Bool {
             !findings.isEmpty || !details.isEmpty || history?.hasRecordedChanges == true || !fakeRedactions.isEmpty
         }
 
         public static func read(_ url: URL, exiftool: ExifTool) async throws -> Self {
-            let stamp = try Stamp(url)
+            guard let stamp = FileFingerprint(url, followingSymlinks: true) else { throw CocoaError(.fileReadUnknown) }
             let sections = try await MetadataFile.load(url, exiftool: exiftool, strict: true)
             let ext = url.pathExtension.lowercased()
             let history = ChangeHistory.read(url)
@@ -58,12 +58,14 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
         }
 
         public func checkUnchanged(_ url: URL) throws {
-            guard try stamp == Stamp(url) else { throw CocoaError(.fileReadUnknown) }
+            guard stamp == FileFingerprint(url, followingSymlinks: true) else { throw CocoaError(.fileReadUnknown) }
         }
 
+        /// macOS adds access records when the file is opened; they say nothing about its contents.
         fileprivate var populatedFields: Set<FieldID> {
             Set(sections.filter { $0.title != PhotoPeople.sidecarSectionTitle }.flatMap(\.fields).filter {
                 !$0.value.isEmpty && $0.id.group != FileAttributes.systemGroup && $0.id.group != "Composite"
+                    && !($0.id.group == FileAttributes.xattrGroup && FileFingerprint.accessRecords.contains($0.id.name))
             }.map(\.id))
         }
 
@@ -82,23 +84,6 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
             return Audit(sha256: digest.hash, byteCount: digest.size, findings: counts,
                          revisionCount: history?.revisions ?? 0, recordedChangeCount: history?.recordedChangeCount ?? 0,
                          fakeRedactionCount: fakeRedactions.count, fields: populatedFields)
-        }
-    }
-
-    fileprivate struct Stamp: Equatable, Sendable {
-        let device: dev_t
-        let inode: ino_t
-        let size: off_t
-        let seconds: Int
-        let nanos: Int
-
-        init(_ url: URL) throws {
-            var info = stat()
-            guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-                throw CocoaError(.fileReadUnknown)
-            }
-            (device, inode, size) = (info.st_dev, info.st_ino, info.st_size)
-            (seconds, nanos) = (info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec)
         }
     }
 

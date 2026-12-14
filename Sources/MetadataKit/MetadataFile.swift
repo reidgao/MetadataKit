@@ -463,6 +463,11 @@ public enum MetadataFile {
                 try Data(updated).write(to: target)
                 return target
             }
+            // ExifTool writes PDFs as an appended update and keeps the superseded objects, so
+            // removed values would stay recoverable. It is only trusted with pure additions and edits.
+            if changes.removesValues {
+                throw (try? PDFFile(bytes: bytes))?.isEncrypted == true ? MetadataError.encryptedPDF : MetadataError.pdfRemovalUnverifiable
+            }
         }
 
         let written = try await writeWithExifTool(url, changes, exiftool: exiftool, work: work)

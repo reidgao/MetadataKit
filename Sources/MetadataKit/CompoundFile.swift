@@ -2,6 +2,10 @@ import Foundation
 
 /// Edits OLE compound files (.doc, .ppt, .xls) in place. Only the sectors of the rewritten
 /// stream and the allocation tables change; every other byte of the file stays as it was.
+///
+/// Every table and chain is checked against the file itself: a sector must start inside the file,
+/// no chain may visit a sector twice, and sizes are bounded by the file's length. A crafted file
+/// therefore throws `MetadataError.malformed` instead of looping, trapping or exhausting memory.
 struct CompoundFile {
     private static let free = 0xFFFF_FFFF
     private static let endOfChain = 0xFFFF_FFFE
@@ -30,17 +34,21 @@ struct CompoundFile {
         sectorSize = 1 << shift
         miniCutoff = bytes.u32(0x38)
 
+        let fatCount = bytes.u32(0x2C)
+        guard fatCount <= sectorsInFile else { throw MetadataError.malformed(detail: "OLE FAT larger than the file") }
         var difat = (0..<109).map { bytes.u32(0x4C + 4 * $0) }
         var next = bytes.u32(0x44)
-        var guardCount = 0
-        while next != Self.endOfChain, next != Self.free, guardCount < 1 << 20 {
+        var visited = Set<Int>()
+        while next != Self.endOfChain, next != Self.free {
             let o = offset(of: next)
-            guard o + sectorSize <= bytes.count else { throw MetadataError.malformed(detail: "Corrupt OLE file") }
+            guard visited.insert(next).inserted, o + sectorSize <= bytes.count else {
+                throw MetadataError.malformed(detail: "Corrupt OLE DIFAT chain")
+            }
             difat += (0..<(sectorSize / 4 - 1)).map { bytes.u32(o + 4 * $0) }
             next = bytes.u32(o + sectorSize - 4)
-            guardCount += 1
         }
-        fatSectors = Array(difat.filter { $0 != Self.free }.prefix(bytes.u32(0x2C)))
+        fatSectors = Array(difat.filter { $0 != Self.free }.prefix(fatCount))
+        guard Set(fatSectors).count == fatSectors.count else { throw MetadataError.malformed(detail: "OLE FAT sector listed twice") }
         for s in fatSectors {
             let o = offset(of: s)
             guard o + sectorSize <= bytes.count else { throw MetadataError.malformed(detail: "Corrupt OLE file") }
@@ -85,7 +93,7 @@ struct CompoundFile {
     }
 
     func read(_ index: Int) throws -> [UInt8] {
-        let size = entrySize(index)
+        let size = try entrySize(index)
         if size == 0 { return [] }
         var out: [UInt8] = []
         if size < miniCutoff {
@@ -106,7 +114,7 @@ struct CompoundFile {
     }
 
     mutating func write(_ index: Int, _ data: [UInt8]) throws {
-        let oldSize = entrySize(index)
+        let oldSize = try entrySize(index)
         if oldSize > 0 {
             if oldSize < miniCutoff {
                 for m in try miniChain(from: entryStart(index)) {
@@ -129,7 +137,8 @@ struct CompoundFile {
                 for _ in 0..<count { sectors.append(try allocMini()) }
                 for (i, m) in sectors.enumerated() {
                     miniFAT[m] = i + 1 < count ? sectors[i + 1] : Self.endOfChain
-                    let (o, _) = miniOffset(m)
+                    let (o, inFile) = miniOffset(m)
+                    guard inFile else { throw MetadataError.malformed(detail: "OLE mini sector outside the file") }
                     let chunk = data[(i * 64)..<min(data.count, (i + 1) * 64)]
                     bytes.replaceSubrange(o..<o + 64, with: chunk + [UInt8](repeating: 0, count: 64 - chunk.count))
                 }
@@ -160,6 +169,9 @@ struct CompoundFile {
 
     private mutating func allocSector() throws -> Int {
         if let i = fat.firstIndex(of: Self.free) {
+            // A free sector past the end may only extend the file by one sector; a FAT that claims
+            // sectors the file does not have must not make the save pad it out by gigabytes.
+            guard i <= sectorsInFile else { throw MetadataError.malformed(detail: "OLE FAT covers sectors past the file") }
             ensureFile(containing: i)
             fat[i] = Self.endOfChain
             return i
@@ -168,7 +180,9 @@ struct CompoundFile {
         guard fatSectors.count < 109, bytes.u32(0x44) == Self.endOfChain || bytes.u32(0x44) == Self.free else {
             throw MetadataError.tooLarge(detail: "OLE FAT cannot grow")
         }
-        guard (bytes.count / sectorSize) - 1 <= new else { throw MetadataError.malformed(detail: "Corrupt OLE file") }
+        guard (bytes.count / sectorSize) - 1 <= new, new <= sectorsInFile else {
+            throw MetadataError.malformed(detail: "Corrupt OLE file")
+        }
         ensureFile(containing: new)
         fat += [Int](repeating: Self.free, count: sectorSize / 4)
         fat[new] = Self.fatSector
@@ -181,13 +195,18 @@ struct CompoundFile {
     private mutating func allocMini() throws -> Int {
         if let i = miniFAT.firstIndex(of: Self.free) {
             let needed = ((i + 1) * 64 + sectorSize - 1) / sectorSize
+            // As with the FAT, a free mini sector may only extend the mini stream by one sector; a
+            // miniFAT that claims mini sectors the stream does not have must not grow it 16-fold.
+            guard needed <= rootChain.count + 1 else {
+                throw MetadataError.malformed(detail: "OLE miniFAT covers sectors past the mini stream")
+            }
             while rootChain.count < needed {
                 let s = try allocSector()
                 if let last = rootChain.last { fat[last] = s } else { bytes.put32(s, at: entryOffset(0) + 116) }
                 rootChain.append(s)
             }
             let root = entryOffset(0)
-            if entrySize(0) < (i + 1) * 64 { bytes.put64(UInt64((i + 1) * 64), at: root + 120) }
+            if try entrySize(0) < (i + 1) * 64 { bytes.put64(UInt64((i + 1) * 64), at: root + 120) }
             miniFAT[i] = Self.endOfChain
             return i
         }
@@ -230,6 +249,9 @@ struct CompoundFile {
 
     private func offset(of sector: Int) -> Int { (sector + 1) * sectorSize }
 
+    /// Sectors that start inside the file (the last one may be cut short).
+    private var sectorsInFile: Int { max(0, (bytes.count + sectorSize - 1) / sectorSize - 1) }
+
     private func miniOffset(_ m: Int) -> (Int, Bool) {
         let index = m * 64 / sectorSize
         guard index < rootChain.count else { return (0, false) }
@@ -237,11 +259,14 @@ struct CompoundFile {
         return (o, o + 64 <= bytes.count)
     }
 
+    /// The sectors of a FAT chain. Each must start inside the file and appear once, so a chain is
+    /// never longer than the file has sectors.
     private func chain(from start: Int) throws -> [Int] {
         var out: [Int] = []
+        var visited = Set<Int>()
         var s = start
         while s != Self.endOfChain, s != Self.free {
-            guard s >= 0, s < fat.count, out.count <= fat.count else {
+            guard s >= 0, s < fat.count, s < sectorsInFile, visited.insert(s).inserted else {
                 throw MetadataError.malformed(detail: "Corrupt OLE file")
             }
             out.append(s)
@@ -252,9 +277,10 @@ struct CompoundFile {
 
     private func miniChain(from start: Int) throws -> [Int] {
         var out: [Int] = []
+        var visited = Set<Int>()
         var s = start
         while s != Self.endOfChain, s != Self.free {
-            guard s < miniFAT.count, out.count <= miniFAT.count else { throw MetadataError.malformed(detail: "Corrupt OLE file") }
+            guard s >= 0, s < miniFAT.count, visited.insert(s).inserted else { throw MetadataError.malformed(detail: "Corrupt OLE file") }
             out.append(s)
             s = miniFAT[s]
         }
@@ -268,8 +294,15 @@ struct CompoundFile {
 
     private func entryType(_ i: Int) -> Int { Int(bytes[entryOffset(i) + 66]) }
     private func entryStart(_ i: Int) -> Int { bytes.u32(entryOffset(i) + 116) }
-    private func entrySize(_ i: Int) -> Int {
-        sectorSize == 512 ? bytes.u32(entryOffset(i) + 120) : Int(bytes.u64(entryOffset(i) + 120))
+    /// A stream's declared size. Version 3 files (512-byte sectors) only use the low 32 bits; version 4
+    /// files store 64 bits, which must still fit in the file.
+    private func entrySize(_ i: Int) throws -> Int {
+        let o = entryOffset(i) + 120
+        let raw = sectorSize == 512 ? UInt64(bytes.u32(o)) : bytes.u64(o)
+        guard let size = Int(exactly: raw), size <= bytes.count else {
+            throw MetadataError.malformed(detail: "OLE stream larger than the file")
+        }
+        return size
     }
 
     private func entryName(_ i: Int) -> String {
