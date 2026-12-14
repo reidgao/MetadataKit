@@ -105,6 +105,11 @@ import Testing
         """
         try Data(xmp.utf8).write(to: sidecarURL)
         #expect(PhotoPeople.sidecarURL(for: photoURL) == sidecarURL)
+        for ext in ["HIF", "RAF", "3fr", "FFF", "crw", "NRW", "rwl", "X3F"] {
+            let cameraFile = photoURL.deletingPathExtension().appendingPathExtension(ext)
+            #expect(PhotoPeople.sidecarURL(for: cameraFile) == sidecarURL)
+        }
+        #expect(PhotoPeople.sidecarURL(for: photoURL.appendingPathExtension("txt")) == nil)
 
         let sections = try await MetadataFile.load(photoURL, exiftool: Support.exiftool)
         let sidecarSection = try #require(sections.first { $0.title == PhotoPeople.sidecarSectionTitle })

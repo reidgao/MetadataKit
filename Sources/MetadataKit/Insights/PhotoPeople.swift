@@ -11,8 +11,8 @@ public enum PhotoPeople {
     /// Media extensions that may carry a companion `.xmp` sidecar file (e.g. Apple Photos
     /// "Export Unmodified Original → Export IPTC as XMP", Lightroom, or `osxphotos`).
     public static let sidecarMediaExtensions: Set<String> = [
-        "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "webp", "gif", "avif", "jxl", "jp2", "psd",
-        "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
+        "jpg", "jpeg", "heic", "heif", "hif", "png", "tif", "tiff", "webp", "gif", "avif", "jxl", "jp2", "psd",
+        "dng", "crw", "cr2", "cr3", "nef", "nrw", "arw", "raf", "orf", "rw2", "rwl", "pef", "srw", "3fr", "fff", "x3f",
         "mp4", "mov", "m4v",
     ]
 
