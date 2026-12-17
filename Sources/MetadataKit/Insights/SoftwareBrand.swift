@@ -22,6 +22,7 @@ public struct SoftwareBrand: Hashable, Sendable {
     /// Prefer the longest complete product name at the start. Lookups on visible
     /// rows are bounded independently of the number of supported applications.
     public static func identify(_ value: String) -> Self? {
+        guard value.utf8.count <= Brands.maxNameBytes else { return nil }
         let words = tokens(in: value)
         guard let first = words.first else { return nil }
         if ["macos", "os", "mac", "ios", "ipados"].contains(first),

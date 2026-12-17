@@ -19,6 +19,7 @@ final class ExifToolProcess: @unchecked Sendable {
         let errors: FileHandle
     }
 
+    static let readLimit = 4 << 20
     private static let idleLifetime: TimeInterval = 30
 
     /// The system Perl that runs ExifTool.
@@ -59,7 +60,6 @@ final class ExifToolProcess: @unchecked Sendable {
     private var nextCommandID: UInt64 = 0
     // Touched only on `queue`.
     private var running: Running?
-    private var sequence = 0
     private var idleShutdown: DispatchWorkItem?
 
     private final class CancellationFlag: @unchecked Sendable {
@@ -91,10 +91,10 @@ final class ExifToolProcess: @unchecked Sendable {
     /// cancelling the enclosing Swift `Task` immediately terminates the child Perl process so switching
     /// folders or clicking Pause/Stop frees the disk and worker pool within milliseconds.
     /// Mutating write commands always pass `cancellable: false` so in-flight writes are never interrupted.
-    func run(_ arguments: [String], cancellable: Bool = false) async throws -> Output {
+    func run(_ arguments: [String], cancellable: Bool = false, outputLimit: Int? = ExifToolProcess.readLimit) async throws -> Output {
         if !cancellable {
             return try await withCheckedThrowingContinuation { continuation in
-                queue.async { continuation.resume(with: Result { try self.exchange(arguments) }) }
+                queue.async { continuation.resume(with: Result { try self.exchange(arguments, outputLimit: outputLimit) }) }
             }
         }
 
@@ -113,7 +113,7 @@ final class ExifToolProcess: @unchecked Sendable {
                         return
                     }
                     continuation.resume(with: Result {
-                        try self.exchange(arguments, commandID: commandID, cancellationFlag: flag)
+                        try self.exchange(arguments, outputLimit: outputLimit, commandID: commandID, cancellationFlag: flag)
                     })
                 }
             }
@@ -144,6 +144,7 @@ final class ExifToolProcess: @unchecked Sendable {
     /// prints the exit status on standard error, then `-execute<id>` prints `{ready<id>}` on standard output.
     private func exchange(
         _ arguments: [String],
+        outputLimit: Int?,
         commandID: UInt64? = nil,
         cancellationFlag: CancellationFlag? = nil
     ) throws -> Output {
@@ -175,8 +176,8 @@ final class ExifToolProcess: @unchecked Sendable {
             }
         }
 
-        sequence += 1
-        let id = sequence
+        // Binary payloads can include predictable ready markers, even at a pipe boundary.
+        let id = UInt64.random(in: 1 ... .max)
         let lines = arguments + ["-echo4", "{status\(id):${status}}", "-execute\(id)"]
         do {
             try live.input.write(contentsOf: Data(lines.map(Self.argumentLine).joined().utf8))
@@ -191,14 +192,18 @@ final class ExifToolProcess: @unchecked Sendable {
         let ready = Data("{ready\(id)}\n".utf8)
         let statusPrefix = Data("{status\(id):".utf8)
         // Both pipes are drained at once, so a long answer on one cannot stall behind the other.
-        nonisolated(unsafe) var errData = Data()
+        nonisolated(unsafe) var errors: Data?
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global().async {
-            errData = Self.read(live.errors) { Self.statusMark(in: $0, prefix: statusPrefix) != nil }
+            errors = Self.read(live.errors, process: live.process, limit: outputLimit == nil ? nil : 256 << 10) {
+                Self.statusMark(in: $0, prefix: statusPrefix) != nil
+            }
             group.leave()
         }
-        let outData = Self.read(live.output) { $0.count >= ready.count && $0.suffix(ready.count) == ready }
+        let output = Self.read(live.output, process: live.process, limit: outputLimit.map { $0 + ready.count }) {
+            $0.suffix(ready.count) == ready
+        }
         group.wait()
 
         if let commandID { clearActiveCommand(id: commandID) }
@@ -207,12 +212,17 @@ final class ExifToolProcess: @unchecked Sendable {
             throw CancellationError()
         }
 
+        guard var outData = output, let errData = errors else {
+            stop()
+            throw MetadataError.tooLarge(detail: "ExifTool response")
+        }
         guard outData.suffix(ready.count) == ready, let mark = Self.statusMark(in: errData, prefix: statusPrefix) else {
             stop()
             let said = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw MetadataError.exiftool(said.isEmpty ? "ExifTool stopped before finishing the command." : said)
         }
-        return Output(out: Data(outData.dropLast(ready.count)), err: errData.subdata(in: 0..<mark.start), status: mark.status)
+        outData.removeLast(ready.count)
+        return Output(out: outData, err: errData.subdata(in: 0..<mark.start), status: mark.status)
     }
 
     private func clearActiveCommand(id: UInt64) {
@@ -275,7 +285,7 @@ final class ExifToolProcess: @unchecked Sendable {
 
     /// Reads until `isComplete` accepts what has arrived, or the stream ends.
     /// Uses direct POSIX `read` into a reusable 64 KB buffer to avoid per-chunk Objective-C allocations.
-    private static func read(_ handle: FileHandle, until isComplete: (Data) -> Bool) -> Data {
+    private static func read(_ handle: FileHandle, process: Process, limit: Int?, until isComplete: (Data) -> Bool) -> Data? {
         let fd = handle.fileDescriptor
         var buffer = Data()
         buffer.reserveCapacity(65_536)
@@ -285,6 +295,12 @@ final class ExifToolProcess: @unchecked Sendable {
             if n <= 0 {
                 if n < 0 && errno == EINTR { continue }
                 break
+            }
+            // Stop the producer immediately. Waiting for the other pipe first would
+            // deadlock if the child were still writing to this one.
+            if let limit, n > limit - buffer.count {
+                if process.isRunning { process.terminate() }
+                return nil
             }
             buffer.append(scratch, count: n)
         }

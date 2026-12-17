@@ -1531,43 +1531,43 @@
       "localizations": {
         "de": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "Die Metadaten ließen sich aus diesem PDF nicht entfernen, ohne frühere Kopien in der Datei zu lassen. Die Datei blieb unverändert."
           }
         },
         "es": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "No se pudieron eliminar los metadatos de este PDF sin dejar copias anteriores en el archivo, así que el archivo no se modificó."
           }
         },
         "fr": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "Impossible de supprimer les métadonnées de ce PDF sans laisser des copies antérieures dans le fichier ; le fichier n’a pas été modifié."
           }
         },
         "ja": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "ファイル内に以前のコピーを残さずにこの PDF からメタデータを削除できなかったため、ファイルは変更していません。"
           }
         },
         "ko": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "파일에 이전 사본을 남기지 않고는 이 PDF에서 메타데이터를 제거할 수 없어, 파일을 그대로 두었습니다."
           }
         },
         "zh-Hans": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "无法在不留下早期副本的情况下从此 PDF 中移除元数据，文件保持原样未改动。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "無法在不留下早期副本的情況下從此 PDF 中移除後設資料，檔案保持原樣未更動。"
           }
         }

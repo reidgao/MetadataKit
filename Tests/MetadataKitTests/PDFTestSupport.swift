@@ -39,6 +39,7 @@ struct PDFAssembler {
         for n in free { rows[n] = "0000000000 00001 f \n" }
         let at = bytes.count
         var text = "xref\n"
+        if rows.isEmpty { text += "0 0\n" }
         for (n, row) in rows.sorted(by: { $0.key < $1.key }) { text += "\(n) 1\n" + row }
         text += "trailer\n<<\(trailer)\(lastXRef.map { "/Prev \($0)" } ?? "")>>\nstartxref\n\(at)\n%%EOF\n"
         bytes += Array(text.utf8)

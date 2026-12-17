@@ -79,44 +79,129 @@ import Testing
         #expect(HistoryReconstructor.versions(in: Support.fixture("PDF.pdf")).isEmpty)
     }
 
+    @Test func deletionOnlyPDFUpdatePreservesTheRecoverableOriginal() throws {
+        var pdf = PDFAssembler()
+        pdf.object(1, PDFAssembler.catalog)
+        pdf.object(2, PDFAssembler.pages)
+        pdf.object(3, PDFAssembler.page)
+        pdf.object(4, "<</Author(Draft author)/Title(A note about /Linearized)>>")
+        pdf.table(trailer: "/Size 5/Root 1 0 R/Info 4 0 R")
+        let original = Data(pdf.bytes.dropLast()) // Through the first %%EOF.
+
+        // Removing the Info object needs a free entry but no new object declarations.
+        pdf.table(trailer: "/Size 5/Root 1 0 R % /XRefStm\n", free: [4])
+        try expectStillAPDF(pdf.bytes)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(pdf.bytes).write(to: url)
+
+        let result = HistoryReconstructor.inspect(url)
+        #expect(result.history?.revisions == 2)
+        #expect(result.history?.earlierVersionsRecoverable == true)
+        #expect(result.versions.map(\.role) == [.original, .current])
+        let first = try #require(result.versions.first)
+        #expect(first.author == "Draft author")
+        #expect(result.versions.last?.author == nil)
+        #expect(try HistoryReconstructor.reconstruct(first, from: url) == original)
+    }
+
+    private func hybridPDF(info: Int = 4) -> PDFAssembler {
+        var pdf = PDFAssembler()
+        pdf.object(1, PDFAssembler.catalog)
+        pdf.object(2, PDFAssembler.pages)
+        pdf.object(3, PDFAssembler.page)
+        pdf.object(4, "<</Title(Draft)>>")
+        pdf.object(5, "<</Title(Final)>>")
+        let stream = pdf.bytes.count
+        pdf.xrefStream(6, trailer: "/Size 7/Root 1 0 R/Info 4 0 R")
+        pdf.table(trailer: "/Size 7/Root 1 0 R/Info \(info) 0 R/XRefStm \(stream)")
+        return pdf
+    }
+
     @Test func hybridReferencePDFExportedOnceHasSingleRevision() throws {
-        // Simulates Microsoft Word / Office ISO 32000-1 §7.5.8.4 hybrid-reference trailer (`xref 0 0` + `/XRefStm`).
-        var data = try Data(contentsOf: Support.fixture("PDF.pdf"))
-        let hybridTrailer = """
-            \nxref
-            0 0
-            trailer
-            <</Size 10/Root 1 0 R/Prev 100/XRefStm 80>>
-            startxref
-            \(data.count + 1)
-            %%EOF
-            """
-        data.append(Data(hybridTrailer.utf8))
-
-        let ends = PDFHistory.revisionEnds(in: data)
-        #expect(ends.count == 1)
-        #expect(ends[0] == data.count)
-
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("hybrid-\(UUID().uuidString).pdf")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        try data.write(to: tmp)
-        #expect(HistoryReconstructor.versions(in: tmp).isEmpty)
+        let pdf = hybridPDF()
+        try expectStillAPDF(pdf.bytes)
+        let data = Data(pdf.bytes)
+        #expect(PDFHistory.revisionEnds(in: data) == [data.count - 1])
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try data.write(to: url)
+        let result = HistoryReconstructor.inspect(url)
+        #expect(result.history?.revisions == 1)
+        #expect(result.versions.isEmpty)
     }
 
     @Test func hybridReferencePDFWithSubsequentEditKeepsBothRealRevisions() throws {
-        // Hybrid Word export (2 %%EOF for rev 1) followed by a genuine incremental update (rev 2).
-        let edited = try Data(contentsOf: Support.fixture("Edited.pdf"))
-        let origEnds = PDFHistory.revisionEnds(in: edited)
-        #expect(origEnds.count == 2)
-        let rev1 = edited.prefix(origEnds[0])
-        let rev2Delta = edited.dropFirst(origEnds[0])
-        let hybridCompanion = Data("\nxref\n0 0\ntrailer\n<</Size 10/Root 1 0 R/Prev 100/XRefStm 80>>\nstartxref\n\(rev1.count + 1)\n%%EOF".utf8)
-        let combined = Data(rev1) + hybridCompanion + Data(rev2Delta)
+        var pdf = hybridPDF()
+        let firstEnd = pdf.bytes.count - 1
+        pdf.object(4, "<</Title(Revised)>>")
+        pdf.table(trailer: "/Size 7/Root 1 0 R/Info 4 0 R")
+        try expectStillAPDF(pdf.bytes)
+        #expect(PDFHistory.revisionEnds(in: Data(pdf.bytes)) == [firstEnd, pdf.bytes.count - 1])
+    }
 
-        let ends = PDFHistory.revisionEnds(in: combined)
-        #expect(ends.count == 2)
-        #expect(ends[0] == rev1.count + hybridCompanion.count)
-        #expect(ends[1] == origEnds[1] + hybridCompanion.count)
+    @Test func classicTableAndSupplementaryCompressedObjectsAreOneSave() throws {
+        var pdf = PDFAssembler()
+        pdf.object(1, PDFAssembler.catalog)
+        pdf.object(2, PDFAssembler.pages)
+        pdf.object(3, PDFAssembler.page)
+        pdf.objectStream(5, holding: [(4, "<</Title(Draft)>>")])
+        let stream = pdf.bytes.count
+        pdf.stream(6, dict: "/Type/XRef/Size 7/Index[4 1]/W[1 1 1]", data: [2, 5, 0])
+        pdf.table(trailer: "/Size 7/Root 1 0 R", free: [4])
+        pdf.table(trailer: "/Size 7/Root 1 0 R/XRefStm \(stream)")
+        try expectStillAPDF(pdf.bytes)
+        #expect(PDFHistory.revisionEnds(in: Data(pdf.bytes)) == [pdf.bytes.count - 1])
+    }
+
+    @Test func ambiguousCrossReferencesCannotCertifyASingleRevision() throws {
+        let original = try Data(contentsOf: Support.fixture("PDF.pdf"))
+        let table = "xref\n0 0\ntrailer\n<</Size 10/Root 1 0 R/Prev 100/XRefStm 80>>"
+        let data = original + Data("\n\(table)\nstartxref\n\(original.count + 1)\n%%EOF".utf8)
+        #expect(PDFHistory.revisionEnds(in: data).isEmpty)
+        try expectUnavailableHistory(data)
+    }
+
+    @Test func repeatedMarkersAndReplayedTrailersDoNotOpenExtraSnapshots() throws {
+        let data = try Data(contentsOf: Support.fixture("Revisions.pdf"))
+        let start = try #require(data.range(of: Data("startxref".utf8), options: .backwards))
+        for suffix in [Data("\n%%EOF\n%%EOF\n".utf8), Data(data[start.lowerBound...])] {
+            #expect(PDFHistory.revisionEnds(in: data + suffix).isEmpty)
+            try expectUnavailableHistory(data + suffix)
+        }
+    }
+
+    private func expectUnavailableHistory(_ data: Data) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try data.write(to: url)
+        let inspected = HistoryReconstructor.inspect(url)
+        #expect(inspected.history == nil)
+        #expect(inspected.versions.isEmpty)
+    }
+
+    @Test func pdfWhitespaceInAnUpdatedObjectHeaderDoesNotHideTheRevision() throws {
+        var pdf = PDFAssembler()
+        pdf.object(1, PDFAssembler.catalog)
+        pdf.object(2, PDFAssembler.pages)
+        pdf.object(3, PDFAssembler.page)
+        pdf.table(trailer: "/Size 4/Root 1 0 R")
+        let firstEnd = pdf.bytes.count - 1
+        pdf.object(2, "<</Type/Pages/Kids[3 0 R]/Count 1 % /XRefStm\n>>")
+        pdf.table(trailer: "/Size 4/Root 1 0 R")
+        var bytes = pdf.bytes
+        bytes[firstEnd + 2] = 0 // NUL separates the object number and generation in "2 0 obj".
+        try expectStillAPDF(bytes)
+        #expect(PDFHistory.revisionEnds(in: Data(bytes)) == [firstEnd, bytes.count - 1])
+    }
+
+    @Test func changingTheInfoReferenceIsARevisionEvenWithAnEmptyTable() throws {
+        let pdf = hybridPDF(info: 5)
+        try expectStillAPDF(pdf.bytes)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(pdf.bytes).write(to: url)
+        #expect(HistoryReconstructor.versions(in: url).map(\.title) == ["Draft", "Final"])
     }
 
     // MARK: - Word reconstruction & diff

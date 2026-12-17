@@ -21,6 +21,21 @@ import Testing
         #expect(Brands.candidates(for: Self.field("IFD0", name), value: value).first == brand)
     }
 
+    @Test(arguments: ["Make", "LensMake", "DeviceManufacturer"])
+    func oversizedMakerSkipsEvenAnEarlyMatch(_ name: String) {
+        let field = Self.field("IFD0", name)
+        let value = "Canon " + String(repeating: "x", count: 1024 - "Canon ".utf8.count)
+        #expect(Brands.candidates(for: field, value: value) == [.logo("canon")])
+        #expect(Brands.candidates(for: field, value: value + "x").isEmpty)
+    }
+
+    @Test func softwareLimitCountsBytesBeforeSplittingCharacters() {
+        // Combining marks can make one character longer than a whole ordinary product name.
+        let value = "Adobe Photoshop 1.0 a" + String(repeating: "\u{301}", count: 512)
+        #expect(SoftwareBrand.identify(value) == nil)
+        #expect(Brands.candidates(for: Self.field("XMP-xmp", "CreatorTool"), value: value).isEmpty)
+    }
+
     @Test func everySoftwareAliasMapsToExactlyOneIcon() {
         let entries = SoftwareBrand.entries
         #expect(Set(entries.map(\.product.iconID)).count == entries.count)

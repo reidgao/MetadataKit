@@ -3,6 +3,79 @@ import Testing
 @testable import MetadataKit
 
 @Suite struct BatchLoadTests {
+    /// A local worker with deterministic response sizes, independent of ExifTool version.
+    private func fixtureWorker() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pl")
+        let worker = #"""
+        $| = 1;
+        my @paths;
+        while (<STDIN>) {
+            chomp;
+            s/^#\[CSTR\]//;
+            push @paths, $_ if m{^/};
+            next unless /^-execute(\d+)$/;
+            my $id = $1;
+            if (grep { $_ eq "/err" } @paths) {
+                print STDERR "e" x (300 * 1024);
+            } elsif (grep { $_ eq "/cover" } @paths) {
+                print "c" x ((8 << 20) + 1);
+            } elsif (@paths) {
+                my @rows;
+                for my $path (@paths) {
+                    my $value = $path =~ /large/ ? ("a" x (2 << 20)) : "ok";
+                    push @rows, qq|{"SourceFile":"$path","XMP:Title":"$value"}|;
+                }
+                print "[", join(",", @rows), "]";
+            } else {
+                print "tags";
+            }
+            print STDERR "{status$id:0}\n";
+            print "{ready$id}\n";
+            @paths = ();
+        }
+        """#
+        try Data(worker.utf8).write(to: url)
+        return url
+    }
+
+    @Test func outputLimitsRejectEitherPipeAndRecycleTheWorker() async throws {
+        let script = try fixtureWorker()
+        defer { try? FileManager.default.removeItem(at: script) }
+        let process = ExifToolProcess(script: script)
+        for args in [["-listw"], ["/err"]] {
+            do {
+                _ = try await process.run(args, cancellable: true, outputLimit: args.first == "/err" ? 1024 : 3)
+                Issue.record("Over-limit worker response accepted")
+            } catch MetadataError.tooLarge {}
+            let exact = try await process.run(["-listw"], outputLimit: 4)
+            #expect(exact.out == Data("tags".utf8))
+        }
+        let tool = ExifTool(script: script, maxProcesses: 1)
+        let cover = await tool.binary(URL(fileURLWithPath: "/cover"), tag: "Picture")
+        #expect(cover == nil)
+        #expect(try await tool.version() == "tags")
+    }
+
+    @Test func individualRetriesShareTheChunkBudgetAndKeepSmallNeighbors() async throws {
+        let script = try fixtureWorker()
+        defer { try? FileManager.default.removeItem(at: script) }
+        let tool = ExifTool(script: script, maxProcesses: 1)
+        let first = URL(fileURLWithPath: "/large1")
+        let second = URL(fileURLWithPath: "/large2")
+        let small = URL(fileURLWithPath: "/small")
+        for readOnly in [false, true] {
+            let batch = await tool.readBatch([first, second, small], readOnly: readOnly)
+            let kept = try #require(batch[first]).get()
+            #expect(kept.first?.value.utf8.count == 2 << 20)
+            guard case .failure(MetadataError.tooLarge) = batch[second] else {
+                Issue.record("Retry escaped the aggregate budget")
+                continue
+            }
+            let neighbor = try #require(batch[small]).get()
+            #expect(neighbor.first?.value == "ok")
+        }
+    }
+
     @Test func loadBatchMatchesSingleLoadAcrossMixedFormatsAndSidecar() async throws {
         let jpg = try Support.copy("ExifTool.jpg", as: "BatchParityPhoto.jpg")
         let sidecar = jpg.deletingPathExtension().appendingPathExtension("xmp")
@@ -41,6 +114,12 @@ import Testing
 
         let jpgSections = try #require(batch[jpg]).get()
         #expect(PhotoPeople.extract(from: jpgSections).contains("陈明"))
+
+        try Data().write(to: sidecar)
+        let damaged = await MetadataFile.loadBatch([jpg, pdf], exiftool: Support.exiftool)
+        let single = try await MetadataFile.load(jpg, exiftool: Support.exiftool)
+        let grouped = try #require(damaged[jpg]).get()
+        #expect(grouped == single)
     }
 
     @Test func loadBatchIsolatesMissingAndUnreadableFiles() async throws {
@@ -103,6 +182,7 @@ import Testing
         let fastJpg = try #require(fast[jpg]).get()
         #expect(PhotoPeople.extract(from: fastJpg) == PhotoPeople.extract(from: stdJpg))
         #expect(Findings.analyze(fastJpg).map(\.kind) == Findings.analyze(stdJpg).map(\.kind))
+        #expect(Support.value(fastJpg, "CanonRaw_0x1026", group: "CIFF") == "4 0 2")
 
         let fastPdf = try #require(fast[pdf]).get()
         #expect(!fastPdf.isEmpty)
@@ -163,13 +243,13 @@ import Testing
         #expect(decoded == original)
     }
 
-    @Test func videoBatchScanSkipsMediaDataPayloadWhileKeepingQuickTimeMetadata() async throws {
-        // Minimal valid MP4 with ftyp + 64 KiB mdat payload + minimal moov/mvhd atom.
-        func atom(_ fourcc: String, payload: Data) -> Data {
+    @Test func videoAndMixedScansKeepUnknownTagsAndSkipOnlyMediaData() async throws {
+        // QuickTime stores ©uid as a four-byte code with a single 0xa9 byte.
+        func atom(_ fourcc: String, payload: Data) throws -> Data {
             var d = Data()
             var len = UInt32(8 + payload.count).bigEndian
             withUnsafeBytes(of: &len) { d.append(contentsOf: $0) }
-            d.append(contentsOf: fourcc.utf8)
+            d.append(try #require(fourcc.data(using: .isoLatin1)))
             d.append(payload)
             return d
         }
@@ -184,9 +264,11 @@ import Testing
         withUnsafeBytes(of: &ts) { mvhd.replaceSubrange(12..<16, with: $0) }
         withUnsafeBytes(of: &dur) { mvhd.replaceSubrange(16..<20, with: $0) }
 
-        let mp4Data = atom("ftyp", payload: ftypPayload)
+        // Both the movie header and the identifier follow the media payload.
+        let userData = try atom("udta", payload: atom("©uid", payload: Data("device-identifier".utf8)))
+        let mp4Data = try atom("ftyp", payload: ftypPayload)
             + atom("mdat", payload: Data(repeating: 0xAA, count: 65_536))
-            + atom("moov", payload: atom("mvhd", payload: mvhd))
+            + atom("moov", payload: atom("mvhd", payload: mvhd) + userData)
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -194,11 +276,29 @@ import Testing
         let mp4 = dir.appendingPathComponent("clip.mp4")
         try mp4Data.write(to: mp4)
 
-        let res = await MetadataFile.loadBatch([mp4], exiftool: Support.exiftool, fastScan: true)
-        let sections = try #require(res[mp4]).get()
-        let allNames = Set(sections.flatMap(\.fields).map(\.id.name))
-        #expect(!allNames.contains("MediaData"))
-        #expect(allNames.contains("Duration") || allNames.contains("MajorBrand"))
+        func checkVideo(_ sections: [FieldSection]) {
+            #expect(Support.value(sections, "MediaData") == nil)
+            #expect(Support.value(sections, "MediaDataSize") == "65536")
+            #expect(Support.value(sections, "Duration") != nil)
+            let uid = FieldID(group: "UserData", name: "UserData_uid")
+            let identifiers = Findings.analyze(sections).first { $0.kind == .identifiers }
+            #expect(identifiers?.permanent.contains(uid) == true)
+        }
+
+        checkVideo(try await MetadataFile.load(mp4, exiftool: Support.exiftool, strict: true))
+        let jpg = Support.fixture("ExifTool.jpg")
+        for fastScan in [false, true] {
+            let single = await MetadataFile.loadBatch([mp4], exiftool: Support.exiftool, fastScan: fastScan)
+            checkVideo(try #require(single[mp4]).get())
+            let mixed = await MetadataFile.loadBatch([mp4, jpg], exiftool: Support.exiftool, fastScan: fastScan)
+            checkVideo(try #require(mixed[mp4]).get())
+            let photo = try #require(mixed[jpg]).get()
+            #expect(Support.value(photo, "CanonRaw_0x1026", group: "CIFF") == "4 0 2")
+            // This fixture's second IPTC record is in the trailer skipped by -fast.
+            if !fastScan {
+                #expect(Support.value(photo, "IPTC_ApplicationRecord_183", group: "IPTC2") == "CP_2")
+            }
+        }
     }
 
     @Test func cancellingInFlightBatchScanTerminatesQuicklyWithoutPoisoningWorkerPool() async throws {

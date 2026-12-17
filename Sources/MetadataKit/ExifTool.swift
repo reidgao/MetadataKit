@@ -76,13 +76,20 @@ public actor ExifTool {
     static func isStructural(_ group: String) -> Bool {
         ["ICC", "Adobe", "JFIF", "JFXX", "MPF", "MPImage"].contains { group.hasPrefix($0) }
     }
-    /// Video & media container extensions where `-u` (Unknown) causes ExifTool's `QuickTime.pm` to read
-    /// up to 32 MiB of raw `mdat` video payload into RAM per file only to print a non-editable placeholder.
+
+    /// Containers that use smaller chunks when scheduling batch scans.
     public static let videoContainerExtensions: Set<String> = [
         "mp4", "mov", "m4v", "m4a", "mkv", "avi", "webm", "3gp", "3g2", "mts", "m2ts", "ts",
     ]
 
     private static let common = ["-api", "LargeFileSupport=1", "-charset", "filename=UTF8"]
+
+    /// Unknown tags can contain identifiers. Skip only the raw QuickTime media payload.
+    private static func readArguments(fastScan: Bool = false) -> [String] {
+        var args = common + ["-json", "-G1:4", "-a", "-sep", ", ", "-u", "--QuickTime:MediaData"]
+        if fastScan { args.append("-fast") }
+        return args
+    }
 
     private struct RawEntry: Sendable {
         let id: FieldID
@@ -160,14 +167,13 @@ public actor ExifTool {
         return object
     }
 
-    func read(_ url: URL, strict: Bool = false) async throws -> [Field] {
-        var args = Self.common + ["-json", "-G1:4", "-a", "-sep", ", "]
-        if !Self.videoContainerExtensions.contains(url.pathExtension.lowercased()) {
-            args.append("-u")
-        }
-        args.append(url.path)
-        let result = try await run(args, cancellable: true)
-        let names = try await tagNames()
+    func read(_ url: URL, strict: Bool = false, fastScan: Bool = false) async throws -> [Field] {
+        let result = try await run(Self.readArguments(fastScan: fastScan) + [url.path], cancellable: true)
+        return try await fields(result, for: url, strict: strict, readOnly: false)
+    }
+
+    private func fields(_ result: Output, for url: URL, strict: Bool, readOnly: Bool) async throws -> [Field] {
+        let names: Set<String> = readOnly ? [] : try await tagNames()
         let parsed = try await Task.detached(priority: .userInitiated) {
             let first = try Self.checkedObject(result, ext: url.pathExtension.lowercased(), strict: strict)
             return Self.parseObjectEntries(first, writableTagNames: names)
@@ -180,69 +186,23 @@ public actor ExifTool {
     /// Reads metadata for a chunk of files in ONE single `-stay_open` ExifTool IPC call, parsing JSON
     /// off-actor and isolating any unreadable file via single-file fallback so one bad file never breaks a batch.
     /// Supports immediate task cancellation so pausing or switching folders releases disk I/O and workers right away.
-    func readBatch(_ urls: [URL], fastScan: Bool = false) async -> [URL: Result<[Field], Error>] {
+    func readBatch(_ urls: [URL], fastScan: Bool = false, readOnly: Bool = false) async -> [URL: Result<[Field], Error>] {
         guard !urls.isEmpty, !Task.isCancelled else { return [:] }
-        if urls.count == 1, let only = urls.first {
-            do {
-                if fastScan || Self.videoContainerExtensions.contains(only.pathExtension.lowercased()) {
-                    var args = Self.common + ["-json", "-G1:4", "-a", "-sep", ", "]
-                    if fastScan { args.append("-fast") }
-                    args.append(only.path)
-                    let names = try await tagNames()
-                    let output = try await run(args, cancellable: true)
-                    guard !output.out.isEmpty else {
-                        throw Self.problems(output.err).joined(separator: "\n").nonEmpty.map(MetadataError.exiftool)
-                            ?? MetadataError.unreadable(detail: "ExifTool printed nothing")
-                    }
-                    let parsed = try await Task.detached(priority: .utility) {
-                        let first = try Self.checkedObject(output, ext: only.pathExtension.lowercased(), strict: false)
-                        return Self.parseObjectEntries(first, writableTagNames: names)
-                    }.value
-                    let accepted = try await writable(parsed.filter(\.candidate).map { "\($0.id.group):\($0.id.name)" })
-                    return [only: .success(Self.buildFields(from: parsed, acceptedPairs: accepted, rejectedPairs: rejections(for: only)))]
-                }
-                return [only: .success(try await read(only))]
-            } catch is CancellationError {
-                return [:]
-            } catch {
-                if Task.isCancelled { return [:] }
-                return [only: .failure(error)]
-            }
+        if urls.count == 1 {
+            return await readIndividually(urls, fastScan: fastScan, readOnly: readOnly)
         }
-
-        let containsVideo = urls.contains { Self.videoContainerExtensions.contains($0.pathExtension.lowercased()) }
-        let includeUnknown = !fastScan && !containsVideo
 
         let names: Set<String>
         let output: Output
         do {
-            names = try await tagNames()
+            names = readOnly ? [] : try await tagNames()
             if Task.isCancelled { return [:] }
-            var args = Self.common + ["-json", "-G1:4", "-a", "-sep", ", "]
-            if includeUnknown {
-                args.append("-u")
-            }
-            if fastScan {
-                args.append("-fast")
-            }
-            args.append(contentsOf: urls.map(\.path))
-            output = try await run(args, cancellable: true)
+            output = try await run(Self.readArguments(fastScan: fastScan) + urls.map(\.path), cancellable: true)
         } catch is CancellationError {
             return [:]
         } catch {
             if Task.isCancelled { return [:] }
-            var fallback: [URL: Result<[Field], Error>] = [:]
-            for url in urls {
-                if Task.isCancelled { return [:] }
-                do {
-                    fallback[url] = .success(try await read(url))
-                } catch is CancellationError {
-                    return [:]
-                } catch {
-                    fallback[url] = .failure(error)
-                }
-            }
-            return fallback
+            return await readIndividually(urls, fastScan: fastScan, readOnly: readOnly)
         }
 
         if Task.isCancelled { return [:] }
@@ -306,48 +266,37 @@ public actor ExifTool {
             return built
         }.value
 
-        // Only retry files missing or errored from the batch response so per-file error diagnostics stay exact.
-        for url in parsedBatch.missing {
-            if Task.isCancelled { break }
+        if !parsedBatch.missing.isEmpty {
+            let retries = await readIndividually(parsedBatch.missing, fastScan: fastScan, readOnly: readOnly,
+                                                 remaining: ExifToolProcess.readLimit - output.out.count)
+            results.merge(retries) { current, _ in current }
+        }
+        return results
+    }
+
+    /// Keep successful retries within one chunk's budget. Otherwise falling back
+    /// to individual reads could retain a full response for every file at once.
+    private func readIndividually(
+        _ urls: [URL], fastScan: Bool, readOnly: Bool, remaining: Int = ExifToolProcess.readLimit
+    ) async -> [URL: Result<[Field], Error>] {
+        var available = remaining
+        var results: [URL: Result<[Field], Error>] = [:]
+        for url in urls {
+            if Task.isCancelled { return [:] }
             do {
-                results[url] = .success(try await read(url))
+                guard available > 0 else { throw MetadataError.tooLarge(detail: "ExifTool batch") }
+                let output = try await run(Self.readArguments(fastScan: fastScan) + [url.path],
+                                           cancellable: true, outputLimit: available)
+                let parsed = try await fields(output, for: url, strict: false, readOnly: readOnly)
+                available -= output.out.count
+                results[url] = .success(parsed)
             } catch is CancellationError {
-                break
+                return [:]
             } catch {
                 results[url] = .failure(error)
             }
         }
         return results
-    }
-
-    /// Reads read-only metadata (such as companion `.xmp` sidecars) in one batch command without writability checks.
-    func readReadOnlyBatch(_ urls: [URL]) async -> [URL: [Field]] {
-        guard !urls.isEmpty, !Task.isCancelled else { return [:] }
-        guard let output = try? await run(Self.common + ["-json", "-G1:4", "-a", "-sep", ", "] + urls.map(\.path), cancellable: true),
-              !output.out.isEmpty, !Task.isCancelled else { return [:] }
-
-        return await Task.detached(priority: .utility) {
-            var byPath: [String: URL] = [:]
-            var byStandardPath: [String: URL] = [:]
-            for url in urls {
-                byPath[url.path] = url
-                byStandardPath[url.standardizedFileURL.path] = url
-            }
-
-            let objects = (try? OrderedJSON.parseObjects(output.out)) ?? []
-            var results: [URL: [Field]] = [:]
-            for obj in objects {
-                guard let sourcePath = obj.first(where: { $0.key == "SourceFile" })?.value else { continue }
-                let targetURL = byPath[sourcePath] ?? byStandardPath[URL(fileURLWithPath: sourcePath).standardizedFileURL.path]
-                guard let targetURL else { continue }
-                if obj.contains(where: { $0.key == "ExifTool:Error" }) { continue }
-                let entries = Self.parseObjectEntries(obj, writableTagNames: [])
-                results[targetURL] = entries.map { e in
-                    Field(id: e.id, value: e.value, isEditable: false, isDeletable: false)
-                }
-            }
-            return results
-        }.value
     }
 
     /// The "Group:Tag" pairs ExifTool accepts for writing, checked with its own validation and no file.
@@ -407,7 +356,9 @@ public actor ExifTool {
 
     /// Writes in place; throws on any error or warning so a half-applied edit is never kept.
     func write(_ url: URL, arguments: [String]) async throws {
-        let result = try await run(Self.common + ["-overwrite_original", "-sep", ", "] + arguments + [url.path])
+        // Never stop an in-flight write on receipt of diagnostics.
+        let result = try await run(Self.common + ["-overwrite_original", "-sep", ", "] + arguments + [url.path],
+                                   outputLimit: nil)
         let out = String(decoding: result.out, as: UTF8.self)
         let problems = Self.problems(result.err)
         let assigns = arguments.contains { !$0.hasSuffix("=") }
@@ -441,8 +392,10 @@ public actor ExifTool {
 
     /// Raw binary payload of a single tag (such as an embedded thumbnail or cover art).
     func binary(_ url: URL, tag: String) async -> Data? {
-        guard let out = (try? await run(Self.common + ["-b", "-\(tag)", url.path]))?.out, !out.isEmpty else { return nil }
-        return out
+        guard let result = try? await run(Self.common + ["-b", "-\(tag)", url.path], cancellable: true,
+                                          outputLimit: MetadataFile.embeddedImageByteLimit),
+              result.status == 0, !result.out.isEmpty else { return nil }
+        return result.out
     }
 
     func tagNames() async throws -> Set<String> {
@@ -481,7 +434,9 @@ public actor ExifTool {
 
     /// Runs an ExifTool command on a long-lived process: an idle one, a new one while fewer than
     /// `maxProcesses` exist, otherwise the one with the shortest queue.
-    private func run(_ args: [String], cancellable: Bool = false) async throws -> Output {
+    private func run(
+        _ args: [String], cancellable: Bool = false, outputLimit: Int? = ExifToolProcess.readLimit
+    ) async throws -> Output {
         guard FileManager.default.fileExists(atPath: script.path) else {
             throw MetadataError.exiftool("ExifTool script not found at \(script.path).")
         }
@@ -497,7 +452,7 @@ public actor ExifTool {
                 trimExcessIdleProcesses()
             }
         }
-        return try await process.run(args, cancellable: cancellable)
+        return try await process.run(args, cancellable: cancellable, outputLimit: outputLimit)
     }
 
     private func claimProcess() -> ExifToolProcess {

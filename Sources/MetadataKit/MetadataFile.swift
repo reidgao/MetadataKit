@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 public enum MetadataFile {
     private static let xmpExtensions: Set<String> = [
@@ -25,22 +26,13 @@ public enum MetadataFile {
     /// sidecars, and `Group:all` writability checks into minimal IPC calls while producing identical results to `load`.
     public static func loadBatch(_ urls: [URL], exiftool: ExifTool, fastScan: Bool = false) async -> [URL: Result<[FieldSection], Error>] {
         guard !urls.isEmpty, !Task.isCancelled else { return [:] }
-        if urls.count == 1, let only = urls.first {
-            if let kind = OfficeKind(pathExtension: only.pathExtension.lowercased()) {
-                do {
-                    return [only: .success(try loadOfficeSections(only, kind: kind) + FileAttributes.sections(only))]
-                } catch {
-                    return [only: .failure(error)]
-                }
+        if urls.count == 1, let only = urls.first,
+           !fastScan || OfficeKind(pathExtension: only.pathExtension.lowercased()) != nil {
+            do {
+                return [only: .success(try await load(only, exiftool: exiftool))]
+            } catch {
+                return [only: .failure(error)]
             }
-            if !fastScan && !ExifTool.videoContainerExtensions.contains(only.pathExtension.lowercased()) {
-                do {
-                    return [only: .success(try await load(only, exiftool: exiftool))]
-                } catch {
-                    return [only: .failure(error)]
-                }
-            }
-            // Fall through to cancellable batch path for fastScan / video single-item chunks.
         }
 
         var results: [URL: Result<[FieldSection], Error>] = [:]
@@ -96,7 +88,7 @@ public enum MetadataFile {
             return (sidecarByMedia, uniqueSidecars)
         }.value
         let sidecarByMedia = sidecarDiscovery.byMedia
-        let sidecarFieldsByURL = sidecarDiscovery.unique.isEmpty ? [:] : await exiftool.readReadOnlyBatch(sidecarDiscovery.unique)
+        let sidecarFieldsByURL = sidecarDiscovery.unique.isEmpty ? [:] : await exiftool.readBatch(sidecarDiscovery.unique, readOnly: true)
         if Task.isCancelled { return [:] }
 
         // 4. Prepare per-file grouped sections off-actor (including PDF native info enrichment) and collect all groups.
@@ -127,8 +119,10 @@ public enum MetadataFile {
                     do {
                         let ext = url.pathExtension.lowercased()
                         let arranged = try arrangeExifFields(rawFields, url: url, ext: ext)
-                        let sidecarRaw = sidecarByMedia[url].flatMap { sidecarFieldsByURL[$0] }
-                        let sidecarSection = sidecarRaw.flatMap { buildSidecarSection(from: $0, existingFields: arranged.allFields) }
+                        let sidecarResult = sidecarByMedia[url].flatMap { sidecarFieldsByURL[$0] }
+                        let sidecarSection = try sidecarResult.flatMap {
+                            try sidecarSectionForResult($0, existingFields: arranged.allFields, strict: false)
+                        }
                         for g in arranged.groups {
                             groupPairSet.insert("\(g):all")
                         }
@@ -291,10 +285,25 @@ public enum MetadataFile {
     /// are immediately visible alongside the media file.
     private static func loadSidecarSection(for url: URL, existingFields: [Field], exiftool: ExifTool, strict: Bool) async throws -> FieldSection? {
         guard let sidecar = PhotoPeople.sidecarURL(for: url) else { return nil }
+        let result: Result<[Field], Error>
         do {
-            let raw = try await exiftool.read(sidecar, strict: strict)
-            return buildSidecarSection(from: raw, existingFields: existingFields)
+            result = .success(try await exiftool.read(sidecar, strict: strict))
         } catch {
+            result = .failure(error)
+        }
+        return try sidecarSectionForResult(result, existingFields: existingFields, strict: strict)
+    }
+
+    /// Normal reads tolerate damaged sidecars. A resource limit must still fail the row
+    /// so an incomplete inspection cannot be cached as a successful scan.
+    private static func sidecarSectionForResult(
+        _ result: Result<[Field], Error>, existingFields: [Field], strict: Bool
+    ) throws -> FieldSection? {
+        switch result {
+        case let .success(raw):
+            return buildSidecarSection(from: raw, existingFields: existingFields)
+        case let .failure(error):
+            if case MetadataError.tooLarge = error { throw error }
             if strict || error is CancellationError { throw error }
             return nil
         }
@@ -347,22 +356,53 @@ public enum MetadataFile {
         return (try? await exiftool.sortedTagNames()) ?? []
     }
 
-    /// Extracts embedded preview or cover image bytes for a binary image field, when readable.
+    static let embeddedImageByteLimit = 8 << 20
+
+    /// Extracts only images small enough for preview and thumbnail comparison.
     public static func embeddedImage(_ url: URL, field: Field, exiftool: ExifTool) async -> Data? {
-        guard field.kind == .binary else { return nil }
-        let ext = url.pathExtension.lowercased()
-        if let kind = OfficeKind(pathExtension: ext), field.id.name == "Thumbnail" {
-            guard let bytes = try? [UInt8](Data(contentsOf: url)) else { return nil }
-            if kind == .ooxml { return OOXML.thumbnailBytes(bytes) }
-            if let compound = try? CompoundFile(bytes: bytes),
-               let idx = compound.streamIndex(named: "\u{05}SummaryInformation"),
-               let set = try? PropertySet(bytes: compound.read(idx)),
-               let prop = set.property(0, 17) {
-                return extractEmbeddedImageBytes(prop.raw)
-            }
-            return nil
+        guard !Task.isCancelled, field.kind == .binary else { return nil }
+        // A declared size can save a subprocess, but never authorizes unbounded reads.
+        let prefix = "(Binary data "
+        if field.value.hasPrefix(prefix) {
+            let digits = field.value.dropFirst(prefix.count).prefix(20).prefix(while: \.isNumber)
+            guard digits.count < 20, let size = Int(digits), (1...embeddedImageByteLimit).contains(size) else { return nil }
         }
-        return await exiftool.binary(url, tag: "\(field.id.group):\(field.id.name)")
+
+        let data: Data?
+        if let kind = OfficeKind(pathExtension: url.pathExtension.lowercased()), field.id.name == "Thumbnail" {
+            data = try? officeThumbnail(url, kind: kind)
+        } else {
+            data = await exiftool.binary(url, tag: "\(field.id.group):\(field.id.name)")
+        }
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard !Task.isCancelled, let data, data.count <= embeddedImageByteLimit,
+              let source = CGImageSourceCreateWithData(data as CFData, options) else { return nil }
+        // Comparison uses the first frame, while display uses the primary one.
+        for index in Set([0, CGImageSourceGetPrimaryImageIndex(source)]) {
+            guard (0..<CGImageSourceGetCount(source)).contains(index),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, index, options) as NSDictionary?,
+                  let width = props[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(width),
+                  let height = props[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(height),
+                  width * height <= 16 << 20 else { return nil }
+        }
+        return data
+    }
+
+    private static func officeThumbnail(_ url: URL, kind: OfficeKind) throws -> Data? {
+        // The Office parsers require the whole container. Bound that read independently of the entry.
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        guard size > 0, size <= 64 << 20 else { return nil }
+        try file.seek(toOffset: 0)
+        guard let data = try file.read(upToCount: Int(size)), data.count == size, !Task.isCancelled else { return nil }
+        let bytes = [UInt8](data)
+        if kind == .ooxml { return OOXML.thumbnailBytes(bytes, limit: embeddedImageByteLimit) }
+        let compound = try CompoundFile(bytes: bytes)
+        guard let idx = compound.streamIndex(named: "\u{05}SummaryInformation"),
+              let prop = try PropertySet(bytes: compound.read(idx)).property(0, 17),
+              prop.raw.count <= embeddedImageByteLimit else { return nil }
+        return extractEmbeddedImageBytes(prop.raw)
     }
 
     private static func extractEmbeddedImageBytes(_ raw: [UInt8]) -> Data? {

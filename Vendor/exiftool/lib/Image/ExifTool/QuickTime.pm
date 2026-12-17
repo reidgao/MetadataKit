@@ -10366,6 +10366,8 @@ sub ProcessMOV($$;$)
                 $et->Warn("Skipping '${t}' atom > 32 MiB", 2) and $ignore = 1;
             }
         }
+        # Seek past excluded media bytes after recording size and offset. Later atoms may contain metadata.
+        $ignore = 1 if $topLevel and $tag eq 'mdat' and $$et{EXCL_TAG_LOOKUP}{mediadata};
         if (defined $tagInfo and not $ignore and not ($tagInfo and $$tagInfo{DontRead})) {
             # set document number for this item property if necessary
             if ($$et{IsItemProperty}) {

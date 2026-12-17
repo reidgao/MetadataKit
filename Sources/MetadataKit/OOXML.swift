@@ -316,8 +316,13 @@ enum OOXML {
         return PartXML.children(rels).filter { $0.local == "Relationship" }.map(\.attributes)
     }
 
-    static func thumbnailBytes(_ bytes: [UInt8]) -> Data? {
-        guard let zip = try? ZipArchive(bytes: bytes), let path = thumbnailPath(zip),
+    static func thumbnailBytes(_ bytes: [UInt8], limit: Int) -> Data? {
+        guard let zip = try? ZipArchive(bytes: bytes) else { return nil }
+        func fits(_ name: String) -> Bool {
+            guard let entry = zip.entry(named: name) else { return false }
+            return entry.compressedSize <= limit && entry.uncompressedSize <= limit
+        }
+        guard fits("_rels/.rels"), let path = thumbnailPath(zip), fits(path),
               let raw = try? zip.read(path), !raw.isEmpty else { return nil }
         return Data(raw)
     }

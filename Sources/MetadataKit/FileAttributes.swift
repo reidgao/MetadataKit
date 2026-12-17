@@ -53,6 +53,7 @@ enum FileAttributes {
             dateField("FileInodeChangeDate", date(t.changed), editable: false),
             Field(id: FieldID(group: systemGroup, name: "FilePermissions"), value: permissions(t.mode), isEditable: false, isDeletable: false),
         ])
+        var remaining = maxAttributeBytes
         let attributes = try xattrNames(url.path).map { name in
             if name == "com.apple.ResourceFork" {
                 let size = getxattr(url.path, name, nil, 0, 0, 0)
@@ -60,7 +61,7 @@ enum FileAttributes {
                 return Field(id: FieldID(group: xattrGroup, name: name), value: "(Binary data \(size) bytes)",
                              isEditable: false, isDeletable: false, kind: .binary, label: label(name))
             }
-            let (text, kind) = try describe(name: name, value: xattrValue(url.path, name))
+            let (text, kind) = try describe(name: name, value: xattrValue(url.path, name, remaining: &remaining))
             return Field(id: FieldID(group: xattrGroup, name: name), value: text, isEditable: false,
                          isDeletable: removable.contains(name), kind: kind, label: label(name))
         }
@@ -174,8 +175,9 @@ enum FileAttributes {
                 try verify(target, original: original, fd: fd)
                 var saved: [String: [UInt8]] = [:]
                 if !edits.removals.isEmpty {
+                    var remaining = maxAttributeBytes
                     for name in try xattrNames(target.path) where edits.removals.contains(name) {
-                        saved[name] = try xattrValue(target.path, name)
+                        saved[name] = try xattrValue(target.path, name, remaining: &remaining)
                     }
                 }
                 let newSize = try source.map { try times($0, requireRegular: true).size } ?? original.size
@@ -275,9 +277,13 @@ enum FileAttributes {
 
     // MARK: Helpers
 
+    static let maxAttributeListBytes = 64 << 10
+    static let maxAttributeBytes = 16 << 20
+
     static func xattrNames(_ path: String) throws -> [String] {
         let size = listxattr(path, nil, 0, 0)
         guard size >= 0 else { throw MetadataError.unreadable(detail: "Cannot list attributes") }
+        guard size <= maxAttributeListBytes else { throw MetadataError.tooLarge(detail: "Extended attribute list") }
         if size == 0 { return [] }
         var buffer = [CChar](repeating: 0, count: size)
         guard listxattr(path, &buffer, size, 0) == size else {
@@ -286,10 +292,11 @@ enum FileAttributes {
         return buffer.split(separator: 0).map { String(decoding: $0.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
     }
 
-    private static func xattrValue(_ path: String, _ name: String) throws -> [UInt8] {
+    private static func xattrValue(_ path: String, _ name: String, remaining: inout Int) throws -> [UInt8] {
         let size = getxattr(path, name, nil, 0, 0, 0)
         guard size >= 0 else { throw MetadataError.unreadable(detail: "Cannot read attribute") }
-        guard size <= 16 << 20 else { throw MetadataError.tooLarge(detail: "Extended attribute") }
+        guard size <= remaining else { throw MetadataError.tooLarge(detail: "Extended attribute") }
+        remaining -= size
         var buffer = [UInt8](repeating: 0, count: size)
         guard getxattr(path, name, &buffer, size, 0, 0) == size else {
             throw MetadataError.unreadable(detail: "Attribute changed")

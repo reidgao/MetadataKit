@@ -64,7 +64,7 @@ public enum Findings {
         }),
         (.identifiers, { id in
             ["ImageUniqueID", "DocumentID", "InstanceID", "OriginalDocumentID", "DerivedFromDocumentID", "Identifier",
-             "ContentIdentifier", "MediaGroupUUID", "DocumentNumber", "RootSessionID"].contains(id.name)
+             "ContentIdentifier", "MediaGroupUUID", "DocumentNumber", "RootSessionID", "UserData_uid"].contains(id.name)
         }),
     ]
 

@@ -94,7 +94,8 @@ enum PDFHistory {
     static func inspect(_ url: URL) -> (history: ChangeHistory?, versions: [HistoricalVersion]) {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return (nil, []) }
         let ends = revisionEnds(in: data)
-        guard !ends.isEmpty, ends.count <= 512 else { return (nil, []) }
+        guard !ends.isEmpty else { return (nil, []) }
+        var remainingPages = 8192
         var changes: [Change] = []
         var versions: [HistoricalVersion] = []
         var previous: Snapshot?
@@ -104,6 +105,8 @@ enum PDFHistory {
             let valid = autoreleasepool {
                 guard let doc = PDFDocument(data: data.prefix(end)), !doc.isLocked, doc.pageCount > 0 else { return false }
                 if ends.count == 1 { return doc.page(at: 0) != nil }
+                guard doc.pageCount <= remainingPages else { return false }
+                remainingPages -= doc.pageCount
                 let current = snapshot(doc)
                 guard current.pages.count == doc.pageCount else { return false }
                 let diff = previous.map { compare($0, current, revision: index + 1, startingAt: count) } ?? []
@@ -153,31 +156,46 @@ enum PDFHistory {
         }
         guard rawEnds.count <= 1024, !Task.isCancelled else { return [] }
         if let first = rawEnds.first, rawEnds.count > 1,
-           data.prefix(first).range(of: Data("/Linearized".utf8)) != nil {
+           data.prefix(min(first, 1024)).range(of: Data("/Linearized".utf8)) != nil,
+           data.prefix(first - marker.count).suffix(128).split(whereSeparator: PDFParser.isWhite)
+               .suffix(2).elementsEqual([Data("startxref".utf8), Data("0".utf8)]) {
             rawEnds.removeFirst()
         }
-        // Collapse hybrid-reference companion trailers (/XRefStm with zero indirect objects added).
+        guard rawEnds.count > 1 else { return rawEnds }
+        // Verify all boundaries before opening even the first snapshot. Bound both
+        // the parser's input copy and the cumulative bytes passed to PDFKit.
+        guard data.count <= 256 << 20, let file = try? PDFFile(bytes: Array(data)) else { return [] }
         var merged: [Int] = []
         for end in rawEnds {
-            if let prev = merged.last {
-                let delta = data[prev..<end]
-                if !containsIndirectObject(delta), delta.range(of: Data("/XRefStm".utf8)) != nil {
-                    merged[merged.count - 1] = end
-                    continue
-                }
+            guard !Task.isCancelled else { return [] }
+            if let previous = merged.last,
+               let offset = companionOffset(in: data[previous..<(end - marker.count)]),
+               file.hybridCompanions[offset] == previous - marker.count {
+                merged.removeLast()
             }
             merged.append(end)
+        }
+        // Never silently discard an ambiguous boundary and declare the history clean.
+        guard merged.count <= 512 else { return [] }
+        var remainingBytes = 512 << 20
+        for end in merged {
+            guard file.revisionMarkers.contains(end - marker.count), end <= remainingBytes else { return [] }
+            remainingBytes -= end
         }
         return merged
     }
 
-    private static let indirectObjectRegex = try? NSRegularExpression(pattern: "(?:^|[\\r\\n\\s])\\d+\\s+\\d+\\s+obj\\b")
-
-    /// True if a raw PDF byte slice declares at least one indirect object (`N G obj`).
-    static func containsIndirectObject(_ slice: Data.SubSequence) -> Bool {
-        guard let latin1 = String(data: Data(slice), encoding: .isoLatin1) else { return true }
-        let ns = latin1 as NSString
-        return indirectObjectRegex?.firstMatch(in: latin1, range: NSRange(location: 0, length: ns.length)) != nil
+    private static func companionOffset(in delta: Data) -> Int? {
+        // Bound speculative parsing even when a revision contains large binary streams.
+        guard delta.count <= 64 * 1024 else { return nil }
+        var p = PDFParser(Array(delta))
+        guard let xref = p.token(), xref.text == "xref", p.expect("0"), p.expect("0"),
+              p.expect("trailer"), let trailer = try? p.value().dict,
+              let stream = trailer["XRefStm"]?.int, stream >= 0, stream < delta.startIndex,
+              trailer.entries.allSatisfy({ ["Size", "Root", "Info", "Encrypt", "ID", "Prev", "XRefStm"].contains($0.key) }),
+              p.expect("startxref"), let offset = p.integer(), offset == delta.startIndex + xref.start
+        else { return nil }
+        return p.b[p.i...].allSatisfy(PDFParser.isWhite) ? offset : nil
     }
 
     static func snapshot(_ document: PDFDocument) -> Snapshot {

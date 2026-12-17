@@ -57,6 +57,10 @@ struct PDFFile {
     private(set) var trailer = PDFDict()
     private(set) var startxref = 0
     private(set) var usesXRefStreams = false
+    /// Maps an empty hybrid table to the preceding %%EOF when both describe the same save.
+    private(set) var hybridCompanions: [Int: Int] = [:]
+    /// Positions of %%EOF markers paired with a section on the actual /Prev chain.
+    private(set) var revisionMarkers: Set<Int> = []
 
     init(bytes: [UInt8]) throws {
         self.bytes = bytes
@@ -73,6 +77,7 @@ struct PDFFile {
 
         var offset: Int? = first
         var visited = Set<Int>()
+        var hybrid: (offset: Int, section: Section)?
         var latest = true
         while let off = offset {
             try Task.checkCancellation()
@@ -80,6 +85,12 @@ struct PDFFile {
                 throw MetadataError.malformed(detail: "Corrupt PDF cross-reference chain")
             }
             let section = try readSection(at: base + off)
+            let marker = section.eof(in: bytes, xref: off)
+            if let marker { revisionMarkers.insert(marker) }
+            if let hybrid, hybrid.section.supplements(section, at: off) {
+                hybridCompanions[base + hybrid.offset] = marker
+            }
+            hybrid = section.trailer["XRefStm"] != nil ? (off, section) : nil
             for (num, entry) in section.entries {
                 if xref[num] == nil {
                     xref[num] = entry
@@ -295,9 +306,38 @@ struct PDFFile {
         var entries: [Int: XRef]
         var trailer: PDFDict
         var isStream: Bool
+        var end: Int
+
+        /// Bind the marker to the parsed section, never to a startxref inside a comment.
+        func eof(in bytes: [UInt8], xref: Int) -> Int? {
+            var p = PDFParser(bytes, at: end)
+            guard p.expect("startxref"), p.integer() == xref else { return nil }
+            while p.i < bytes.count, PDFParser.isWhite(bytes[p.i]) { p.i += 1 }
+            return bytes[p.i...].starts(with: "%%EOF".utf8) ? p.i : nil
+        }
+
+        func matchesTrailer(_ other: PDFDict) -> Bool {
+            trailer["Root"]?.ref != nil && trailer["Size"]?.int != nil &&
+                Set(trailer.entries.map(\.key)).count == trailer.entries.count &&
+                Set(other.entries.map(\.key)).count == other.entries.count &&
+                ["Size", "Root", "Info", "Encrypt", "ID"].allSatisfy { trailer[$0] == other[$0] }
+        }
+
+        func supplements(_ previous: Section, at offset: Int) -> Bool {
+            guard !isStream, !previous.isStream, let stream = trailer["XRefStm"]?.int, stream >= 0, stream < offset,
+                  previous.entries.values.contains(.offset(stream, gen: 0)),
+                  matchesTrailer(previous.trailer) else { return false }
+            // A hybrid stream may supply compressed objects marked free by the classic
+            // table, but it must never replace or delete an existing live object.
+            return entries.allSatisfy { number, entry in
+                if previous.entries[number] == entry { return true }
+                if case .compressed = entry { return previous.entries[number] == .free }
+                return false
+            }
+        }
     }
 
-    private func readSection(at offset: Int) throws -> Section {
+    private mutating func readSection(at offset: Int) throws -> Section {
         var p = PDFParser(bytes, at: offset)
         if p.expect("xref") {
             var entries: [Int: XRef] = [:]
@@ -322,11 +362,16 @@ struct PDFFile {
             let trailer = try p.dictionary()
             if let xs = trailer["XRefStm"]?.int, xs >= 0, xs < bytes.count - base {
                 // Hybrid file: the stream locates objects the table lists as free.
-                for (num, e) in try readStreamSection(at: base + xs).entries where entries[num] == nil || entries[num] == .free {
+                let stream = try readStreamSection(at: base + xs)
+                if entries.isEmpty, stream.matchesTrailer(trailer),
+                   trailer["Prev"] == stream.trailer["Prev"] || trailer["Prev"]?.int == xs {
+                    hybridCompanions[offset] = stream.eof(in: bytes, xref: xs)
+                }
+                for (num, e) in stream.entries where entries[num] == nil || entries[num] == .free {
                     entries[num] = e
                 }
             }
-            return Section(entries: entries, trailer: trailer, isStream: false)
+            return Section(entries: entries, trailer: trailer, isStream: false, end: p.i)
         }
         return try readStreamSection(at: offset)
     }
@@ -375,7 +420,7 @@ struct PDFFile {
                 row += 1
             }
         }
-        return Section(entries: entries, trailer: dict, isStream: true)
+        return Section(entries: entries, trailer: dict, isStream: true, end: obj.body.upperBound + "endobj".utf8.count)
     }
 
     // MARK: Byte search

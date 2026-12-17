@@ -11,11 +11,15 @@ public enum Brand: Equatable, Sendable {
 }
 
 public enum Brands {
+    /// Skip decorative matching on long metadata. Even one character can contain many UTF-8 bytes.
+    public static let maxNameBytes = 1024
+
     /// The brands a field's value names, best first: an installed app's own icon beats a bundled logo.
     public static func candidates(for field: Field, value: String) -> [Brand] {
         guard !value.isEmpty, let kind = Findings.kind(of: field.id) else { return [] }
         switch kind {
         case .device where makerFields.contains(field.id.name):
+            guard value.utf8.count <= maxNameBytes else { return [] }
             if names(value, ["Apple"]) { return [.apple] }
             return makers.filter { names(value, $0.words) }.map { .logo($0.slug) }
         case .software where SoftwareBrand.accepts(field.id):

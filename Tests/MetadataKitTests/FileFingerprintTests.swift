@@ -28,6 +28,44 @@ import Testing
 
     private static func pause() { usleep(20_000) }
 
+    @Test func oversizedListSkipsAllocationAndReads() {
+        let digest = FileFingerprint.attributeDigest(list: { buffer, _ in
+            #expect(buffer == nil)
+            return (64 << 10) + 1
+        }, get: { _, _, _ in
+            Issue.record("Unexpected attribute read")
+            return -1
+        })
+        #expect(digest == nil)
+    }
+
+    private static func twoNames(_ buffer: UnsafeMutablePointer<CChar>?, _ size: Int) -> Int {
+        let bytes = "a\0b".utf8CString
+        if let buffer, size == bytes.count {
+            for (offset, byte) in bytes.enumerated() { buffer[offset] = byte }
+        }
+        return bytes.count
+    }
+
+    @Test(arguments: [16 << 20, (16 << 20) + 1])
+    func budgetAppliesToTheSumOfAttributeValues(_ secondSize: Int) {
+        var reads: [String] = []
+        let digest = FileFingerprint.attributeDigest(list: Self.twoNames) { name, buffer, _ in
+            if buffer != nil { reads.append(name) }
+            return name == "a" ? 1 : secondSize
+        }
+        #expect(reads == ["a"])
+        #expect(digest == nil)
+    }
+
+    @Test(arguments: [-1, 0, 2])
+    func unreadableOrChangedAttributeDiscardsTheDigest(_ read: Int) {
+        let digest = FileFingerprint.attributeDigest(list: Self.twoNames) { _, buffer, _ in
+            buffer == nil ? 1 : read
+        }
+        #expect(digest == nil)
+    }
+
     @Test func accessBookkeepingKeepsTheFingerprint() throws {
         let url = try Support.copy("Tracked.docx")
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

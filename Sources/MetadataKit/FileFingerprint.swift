@@ -86,63 +86,61 @@ public struct FileFingerprint: Hashable, Sendable {
 
     // MARK: Extended attributes
 
-    /// Nil when the attribute list cannot be read; the caller then keeps the stricter change time.
     private static func attributeDigest(_ source: Source) -> String? {
+        switch source {
+        case let .path(path, follow):
+            let options = follow ? 0 : XATTR_NOFOLLOW
+            return attributeDigest(list: { listxattr(path, $0, $1, options) },
+                                   get: { getxattr(path, $0, $1, $2, 0, options) })
+        case let .descriptor(fd):
+            return attributeDigest(list: { flistxattr(fd, $0, $1, 0) },
+                                   get: { fgetxattr(fd, $0, $1, $2, 0, 0) })
+        }
+    }
+
+    /// When any attribute cannot be hashed within the per-file budget, keep the stricter change time.
+    static func attributeDigest(list: (UnsafeMutablePointer<CChar>?, Int) -> Int,
+                                get: (String, UnsafeMutableRawPointer?, Int) -> Int) -> String? {
+        guard let names = attributeNames(list) else { return nil }
+        var remaining = FileAttributes.maxAttributeBytes
         var hasher = SHA256()
-        func feed(_ bytes: some Sequence<UInt8>) { hasher.update(data: Array(bytes)) }
         func feed(number: Int) { withUnsafeBytes(of: Int64(number).littleEndian) { hasher.update(bufferPointer: $0) } }
-        guard let names = attributeNames(source) else { return nil }
         for name in names.sorted() where !accessRecords.contains(name) {
-            feed(name.utf8)
-            feed([0])
-            switch attributeValue(source, name, sizeOnly: sizedOnly.contains(name)) {
-            case let .bytes(value): feed(number: value.count); feed(value)
-            case let .unreadable(code): feed(number: -Int(code))
+            let size = get(name, nil, 0)
+            guard size >= 0 else { return nil }
+            name.utf8CString.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+            if sizedOnly.contains(name) {
+                feed(number: MemoryLayout<Int64>.size)
+                feed(number: size)
+                continue
             }
+            guard size <= remaining else { return nil }
+            remaining -= size
+            var value = [UInt8](repeating: 0, count: size)
+            let read = value.withUnsafeMutableBytes { get(name, $0.baseAddress, size) }
+            guard read == size else { return nil }
+            feed(number: size)
+            hasher.update(data: value)
         }
         return "x" + hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Nil only when the list itself cannot be read; a volume without attributes reports none.
-    private static func attributeNames(_ source: Source) -> [String]? {
-        func list(_ buffer: UnsafeMutablePointer<CChar>?, _ size: Int) -> Int {
-            switch source {
-            case let .path(path, follow): listxattr(path, buffer, size, follow ? 0 : XATTR_NOFOLLOW)
-            case let .descriptor(fd): flistxattr(fd, buffer, size, 0)
-            }
-        }
+    private static func attributeNames(_ list: (UnsafeMutablePointer<CChar>?, Int) -> Int) -> [String]? {
         for _ in 0..<3 {
             let size = list(nil, 0)
             if size < 0 { return errno == ENOTSUP ? [] : nil }
+            guard size <= FileAttributes.maxAttributeListBytes else { return nil }
             if size == 0 { return [] }
             var buffer = [CChar](repeating: 0, count: size)
             let read = list(&buffer, size)
-            guard read >= 0 else { if errno == ERANGE { continue }; return nil }
-            return buffer.prefix(read).split(separator: 0).map {
+            guard read == size else {
+                if read >= 0 || errno == ERANGE { continue }
+                return nil
+            }
+            return buffer.split(separator: 0).map {
                 String(decoding: $0.map { UInt8(bitPattern: $0) }, as: UTF8.self)
             }
         }
         return nil
-    }
-
-    private enum AttributeValue {
-        case bytes([UInt8])
-        case unreadable(Int32)
-    }
-
-    private static func attributeValue(_ source: Source, _ name: String, sizeOnly: Bool) -> AttributeValue {
-        func get(_ buffer: UnsafeMutableRawPointer?, _ size: Int) -> Int {
-            switch source {
-            case let .path(path, follow): getxattr(path, name, buffer, size, 0, follow ? 0 : XATTR_NOFOLLOW)
-            case let .descriptor(fd): fgetxattr(fd, name, buffer, size, 0, 0)
-            }
-        }
-        let size = get(nil, 0)
-        guard size >= 0 else { return .unreadable(errno) }
-        if sizeOnly { return .bytes(withUnsafeBytes(of: Int64(size).littleEndian) { Array($0) }) }
-        var value = [UInt8](repeating: 0, count: size)
-        let read = value.withUnsafeMutableBytes { get($0.baseAddress, size) }
-        guard read >= 0 else { return .unreadable(errno) }
-        return .bytes(Array(value.prefix(read)))
     }
 }
