@@ -180,10 +180,9 @@ enum FileAttributes {
                         saved[name] = try xattrValue(target.path, name, remaining: &remaining)
                     }
                 }
-                let newSize = try source.map { try times($0, requireRegular: true).size } ?? original.size
                 let journal = try CommitJournal.begin(
                     target: target, original: original, intendedModified: edits.modified ?? original.modified,
-                    removing: saved.keys.sorted(), newSize: newSize, roots: backupRoots)
+                    removing: saved, source: source, roots: backupRoots)
                 var keep = false
                 // A failed rollback leaves the journal for recovery on the next launch.
                 defer { if keep { journal.release() } else { journal.finish() } }
@@ -194,7 +193,7 @@ enum FileAttributes {
                 try beforeWriting?(journal)
                 var removed = Set<String>()
                 do {
-                    if let source { try copyContents(of: source, into: fd, url: target) }
+                    if let proposed = journal.proposalURL { try copyContents(of: proposed, into: fd, url: target) }
                     for name in saved.keys {
                         guard fremovexattr(fd, name, 0) == 0 else {
                             throw MetadataError.removeFailed(attribute: label(name), code: errno)
@@ -209,7 +208,7 @@ enum FileAttributes {
                     guard lstat(target.path, &st) == 0, st.st_dev == original.device, st.st_ino == original.inode else {
                         throw MetadataError.writeFailed(file: target.lastPathComponent, code: ESTALE)
                     }
-                    guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(target) }
+                    guard DiskFlush.full(fd) else { throw posixError(target) }
                 } catch let writeError {
                     do {
                         if source != nil { try copyContents(of: backup, into: fd, url: target) }
@@ -219,12 +218,20 @@ enum FileAttributes {
                             }) == 0 else { throw posixError(target) }
                         }
                         try restoreTimes(fd, url: target, original: original, edits: SystemEdits())
-                        guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(target) }
+                        guard DiskFlush.full(fd) else { throw posixError(target) }
                     } catch {
                         keep = true
                         throw MetadataError.originalKept(path: backup.path, reason: writeError.localizedDescription)
                     }
                     throw writeError
+                }
+                // The new original is fully flushed. Don't start a rollback here: a failed final flush
+                // may already have installed the completion record. Keep the backup and report the error.
+                do {
+                    try journal.markComplete()
+                } catch {
+                    keep = true
+                    throw MetadataError.originalKept(path: backup.path, reason: error.localizedDescription)
                 }
             }
         }
@@ -254,6 +261,7 @@ enum FileAttributes {
         }
     }
 
+    /// The caller flushes the file, once everything else about it is written too.
     static func copyContents(of source: URL, into fd: Int32, url: URL) throws {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
@@ -272,7 +280,7 @@ enum FileAttributes {
             total += off_t(chunk.count)
         }
         guard expected == total else { throw MetadataError.unreadable(detail: "Incomplete file copy") }
-        guard ftruncate(fd, total) == 0, fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(url) }
+        guard ftruncate(fd, total) == 0 else { throw posixError(url) }
     }
 
     // MARK: Helpers
@@ -292,7 +300,7 @@ enum FileAttributes {
         return buffer.split(separator: 0).map { String(decoding: $0.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
     }
 
-    private static func xattrValue(_ path: String, _ name: String, remaining: inout Int) throws -> [UInt8] {
+    static func xattrValue(_ path: String, _ name: String, remaining: inout Int) throws -> [UInt8] {
         let size = getxattr(path, name, nil, 0, 0, 0)
         guard size >= 0 else { throw MetadataError.unreadable(detail: "Cannot read attribute") }
         guard size <= remaining else { throw MetadataError.tooLarge(detail: "Extended attribute") }

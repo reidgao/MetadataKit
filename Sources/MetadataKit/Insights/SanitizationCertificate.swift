@@ -34,6 +34,8 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
         public let findings: [Finding]
         public let details: [Detail]
         public let history: ChangeHistory?
+        /// False when there is none, and when the file is signed or encrypted.
+        public let hasRemovableHistory: Bool
         public let fakeRedactions: [FakeRedactionFinding]
         fileprivate let stamp: FileFingerprint
 
@@ -52,6 +54,7 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
             let redactions = ext == "pdf" ? try FakeRedactionDetector.inspect(in: url) : []
             let result = Self(sections: sections, findings: Findings.analyze(sections),
                               details: Details.find(in: sections), history: history,
+                              hasRemovableHistory: history?.hasRecordedChanges == true && HistoryCleaner.obstacle(url) == nil,
                               fakeRedactions: redactions, stamp: stamp)
             try result.checkUnchanged(url)
             return result

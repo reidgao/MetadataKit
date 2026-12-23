@@ -5,6 +5,31 @@ import Testing
 @testable import MetadataKit
 
 @Suite struct SafeWriteTests {
+    @Test func stopAtCommitLeavesTheOriginalAndOutputUntouched() async throws {
+        let source = try Support.copy("Tracked.docx")
+        let parent = source.deletingLastPathComponent()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: parent) }
+        let bytes = try Data(contentsOf: source)
+        let stamp = try #require(FileFingerprint(source))
+        let output = parent.appendingPathComponent("copy.docx")
+        let changes = Changes(removeHistory: true)
+        await #expect(throws: CancellationError.self) {
+            try await MetadataFile.save(source, changes, exiftool: Support.exiftool, beforeCommit: {
+                throw CancellationError()
+            })
+        }
+        await #expect(throws: CancellationError.self) {
+            try await MetadataFile.exportCleanCopy(from: source, to: output, changes: changes,
+                exiftool: Support.exiftool, verify: { staged, _ in
+                    #expect(ChangeHistory.read(staged)?.hasRecordedChanges == false)
+                }, beforePublish: { throw CancellationError() })
+        }
+        #expect(try Data(contentsOf: source) == bytes)
+        #expect(FileFingerprint(source) == stamp)
+        #expect(try fm.contentsOfDirectory(atPath: parent.path) == [source.lastPathComponent])
+    }
+
     @Test func exclusiveCopiesRejectAliasesAndKeepExistingTargets() async throws {
         let source = try Support.copy("Tracked.docx")
         let parent = source.deletingLastPathComponent()
@@ -128,7 +153,7 @@ import Testing
         let history = try #require(ChangeHistory.read(url))
         #expect(history.recordedChangeCount == 1)
         #expect(history.hasRecordedChanges)
-        #expect(BatchPlanner.planPreset(url: url, sections: [], history: history, preset: .stripAll).removesHistory)
+        #expect(BatchPlanner.planPreset(url: url, sections: [], hasRemovableHistory: HistoryCleaner.hasRemovableHistory(url), preset: .stripAll).removesHistory)
         let cleaned = try WordCleaner.clean([UInt8](Data(contentsOf: url)))
         try Data(cleaned).write(to: url)
         #expect(ChangeHistory.read(url)?.hasRecordedChanges == false)
@@ -232,13 +257,13 @@ import Testing
         let remove = TemplateRule(target: .tag(group: title.group, name: title.name), action: .remove)
         let set = TemplateRule(target: remove.target, action: .set("New"))
         func plan(_ rules: [TemplateRule]) -> BatchFilePlan {
-            BatchPlanner.planTemplate(url: url, sections: sections, history: nil, template: .init(name: "Check", rules: rules))
+            BatchPlanner.planTemplate(url: url, sections: sections, hasRemovableHistory: false, template: .init(name: "Check", rules: rules))
         }
         #expect(plan([other]).isEmpty)
         #expect(plan([remove, set]).removalCount == 0)
         #expect(plan([remove, set]).editCount == 1)
         let same = TemplateRule(target: remove.target, action: .set("Original"))
-        let overlay = BatchPlanner.planPreset(url: url, sections: sections, history: nil, preset: .stripAll,
+        let overlay = BatchPlanner.planPreset(url: url, sections: sections, hasRemovableHistory: false, preset: .stripAll,
                                               overlayTemplate: .init(name: "Check", rules: [same]))
         #expect(overlay.isEmpty)
         #expect(overlay.removalCount == 0)
@@ -248,7 +273,7 @@ import Testing
             Field(id: FieldID(group: "System", name: "FileModifyDate"), value: "", isEditable: true, isDeletable: false),
         ])
         let edit = TemplateRule(target: .semantic(.title), action: .set("New"))
-        let pdf = BatchPlanner.planTemplate(url: URL(fileURLWithPath: "/tmp/signed.pdf"), sections: [locked], history: nil,
+        let pdf = BatchPlanner.planTemplate(url: URL(fileURLWithPath: "/tmp/signed.pdf"), sections: [locked], hasRemovableHistory: false,
                                             template: .init(name: "Check", rules: [edit]))
         #expect(pdf.isEmpty)
     }

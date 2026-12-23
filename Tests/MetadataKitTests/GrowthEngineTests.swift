@@ -19,12 +19,12 @@ struct GrowthEngineTests {
             ], isGroupDeletable: true),
         ]
 
-        let social = BatchPlanner.planPreset(url: url, sections: sections, history: nil, preset: .socialSafe)
+        let social = BatchPlanner.planPreset(url: url, sections: sections, hasRemovableHistory: false, preset: .socialSafe)
         #expect(social.changes.deletions.contains(FieldID(group: "GPS", name: "all")))
         #expect(!social.changes.deletions.contains(FieldID(group: "PDF", name: "Author")))
         #expect(!social.removesHistory)
 
-        let legal = BatchPlanner.planPreset(url: url, sections: sections, history: nil, preset: .legalClean)
+        let legal = BatchPlanner.planPreset(url: url, sections: sections, hasRemovableHistory: false, preset: .legalClean)
         #expect(legal.changes.deletions.contains(FieldID(group: "PDF", name: "Author")))
         #expect(legal.changes.deletions.contains(FieldID(group: "PDF", name: "Producer")))
         #expect(!legal.changes.deletions.contains(FieldID(group: "PDF", name: "Title")))
@@ -180,7 +180,8 @@ struct GrowthEngineTests {
         let beforeHistory = ChangeHistory.read(workingSrc)
         #expect(beforeHistory?.changes.isEmpty == false)
 
-        let plan = BatchPlanner.planPreset(url: workingSrc, sections: beforeSections, history: beforeHistory, preset: .legalClean)
+        let plan = BatchPlanner.planPreset(url: workingSrc, sections: beforeSections, hasRemovableHistory: HistoryCleaner.hasRemovableHistory(workingSrc),
+                                           preset: .legalClean)
         #expect(plan.removesHistory)
         #expect(plan.removalCount > 0)
 

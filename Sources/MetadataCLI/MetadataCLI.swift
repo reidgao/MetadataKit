@@ -421,7 +421,7 @@ struct MetadataCLI {
         let original = try await SanitizationCertificate.Inspection.read(source, exiftool: exiftool)
         let beforeSections = original.sections
         let beforeHistory = original.history
-        let plan = BatchPlanner.planPreset(url: source, sections: beforeSections, history: beforeHistory, preset: preset)
+        let plan = BatchPlanner.planPreset(url: source, sections: beforeSections, hasRemovableHistory: original.hasRemovableHistory, preset: preset)
 
         if dryRun {
             if asJSON {

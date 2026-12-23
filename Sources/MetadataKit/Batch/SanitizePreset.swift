@@ -45,26 +45,26 @@ public extension BatchPlanner {
     static func planPreset(
         url: URL,
         sections: [FieldSection],
-        history: ChangeHistory?,
+        hasRemovableHistory: Bool,
         preset: SanitizePreset,
         overlayTemplate: MetadataTemplate? = nil
     ) -> BatchFilePlan {
         let basePlan: BatchFilePlan
         switch preset {
         case .stripAll:
-            basePlan = planRemoval(url: url, sections: sections, history: history, mode: .allMetadata(removeHistory: true))
+            basePlan = planRemoval(url: url, sections: sections, hasRemovableHistory: hasRemovableHistory, mode: .allMetadata(removeHistory: true))
         case .socialSafe, .legalClean, .studioDelivery:
             basePlan = planRemoval(
                 url: url,
                 sections: sections,
-                history: history,
+                hasRemovableHistory: hasRemovableHistory,
                 mode: .categories(preset.stripCategories, removeHistory: preset.removesHistory)
             )
         }
 
         guard let overlayTemplate else { return basePlan }
 
-        return planTemplate(url: url, sections: sections, history: history, template: overlayTemplate,
+        return planTemplate(url: url, sections: sections, hasRemovableHistory: hasRemovableHistory, template: overlayTemplate,
                             conflictOverride: nil, preset: basePlan)
     }
 }
@@ -86,7 +86,8 @@ public extension MetadataFile {
         to destination: URL,
         changes: Changes,
         exiftool: ExifTool,
-        verify: (@Sendable (URL, [FieldID]) async throws -> Void)? = nil
+        verify: (@Sendable (URL, [FieldID]) async throws -> Void)? = nil,
+        beforePublish: (@Sendable () throws -> Void)? = nil
     ) async throws -> [FieldID] {
         try Task.checkCancellation()
         let original = try FileAttributes.times(source, requireRegular: true)
@@ -122,6 +123,7 @@ public extension MetadataFile {
         try Task.checkCancellation()
         try FileAttributes.verify(source, original: original)
         try FileAttributes.verify(staged, original: ready)
+        try beforePublish?()
         guard renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
             throw MetadataError.writeFailed(file: destination.lastPathComponent, code: errno)
         }

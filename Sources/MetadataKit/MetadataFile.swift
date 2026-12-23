@@ -428,9 +428,12 @@ public enum MetadataFile {
 
     /// Writes the changes so that only metadata differs: the contents are replaced in place,
     /// and the file's dates, attributes and identity are kept unless edited explicitly.
+    /// `beforeCommit` can withdraw an operation after staging, immediately before the first
+    /// mutation. Once admitted, the transaction finishes or rolls back without interruption.
     /// Returns the removed fields that are still in the file; from then on they load as read-only.
     @discardableResult
-    public static func save(_ url: URL, _ changes: Changes, exiftool: ExifTool) async throws -> [FieldID] {
+    public static func save(_ url: URL, _ changes: Changes, exiftool: ExifTool,
+                            beforeCommit: (@Sendable () throws -> Void)? = nil) async throws -> [FieldID] {
         guard !changes.isEmpty else { return [] }
         try Task.checkCancellation()
         let original = try FileAttributes.times(url, requireRegular: true)
@@ -455,7 +458,9 @@ public enum MetadataFile {
         }
         let unremoved = try await leftovers(content.deletions, in: produced ?? url, exiftool: exiftool)
         if produced != nil || !system.isEmpty {
-            try FileAttributes.commit(url, with: produced, original: original, edits: edits)
+            try FileAttributes.commit(url, with: produced, original: original, edits: edits) { _ in
+                try beforeCommit?()
+            }
         }
         await exiftool.reject(unremoved, in: url)
         return unremoved

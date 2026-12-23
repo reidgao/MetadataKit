@@ -5,7 +5,12 @@ import Testing
 @Suite struct BatchLoadTests {
     /// A local worker with deterministic response sizes, independent of ExifTool version.
     private func fixtureWorker() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pl")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        // Keep the actual writable-tag checker beside the stubbed command worker.
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("lib"),
+            withDestinationURL: Support.exiftoolScript.deletingLastPathComponent().appendingPathComponent("lib"))
+        let url = folder.appendingPathComponent("worker.pl")
         let worker = #"""
         $| = 1;
         my @paths;
@@ -40,8 +45,8 @@ import Testing
 
     @Test func outputLimitsRejectEitherPipeAndRecycleTheWorker() async throws {
         let script = try fixtureWorker()
-        defer { try? FileManager.default.removeItem(at: script) }
-        let process = ExifToolProcess(script: script)
+        defer { try? FileManager.default.removeItem(at: script.deletingLastPathComponent()) }
+        let process = ExifToolProcess(arguments: ExifToolProcess.workerArguments(script: script))
         for args in [["-listw"], ["/err"]] {
             do {
                 _ = try await process.run(args, cancellable: true, outputLimit: args.first == "/err" ? 1024 : 3)
@@ -58,7 +63,7 @@ import Testing
 
     @Test func individualRetriesShareTheChunkBudgetAndKeepSmallNeighbors() async throws {
         let script = try fixtureWorker()
-        defer { try? FileManager.default.removeItem(at: script) }
+        defer { try? FileManager.default.removeItem(at: script.deletingLastPathComponent()) }
         let tool = ExifTool(script: script, maxProcesses: 1)
         let first = URL(fileURLWithPath: "/large1")
         let second = URL(fileURLWithPath: "/large2")
@@ -201,7 +206,6 @@ import Testing
 
         await tool.setMaxProcesses(4)
         #expect(await tool.currentMaxProcesses() == 4)
-        await tool.prewarm(workers: 2)
 
         let jpg = try Support.copy("ExifTool.jpg", as: "RuntimeScale.jpg")
         let loaded = try await MetadataFile.load(jpg, exiftool: tool)
