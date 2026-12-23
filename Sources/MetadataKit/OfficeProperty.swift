@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 enum OfficeSection {
     static let summary = "Summary"
@@ -41,17 +42,55 @@ enum OfficeNames {
 }
 
 public enum DateText {
-    private static func formatter(_ format: String) -> DateFormatter {
+    /// Making a formatter takes far longer than using one, and reading a folder handles several dates per file.
+    private struct Formatters: Sendable {
+        let zone: TimeZone
+        let display: DateFormatter
+        let inputs: [DateFormatter]
+
+        init(zone: TimeZone) {
+            self.zone = zone
+            display = DateText.formatter("yyyy-MM-dd HH:mm:ss", in: zone)
+            inputs = [
+                "yyyy-MM-dd HH:mm:ssXXXXX", "yyyy-MM-dd HH:mm:ss.SSSXXXXX", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm",
+                "yyyy:MM:dd HH:mm:ssXXXXX", "yyyy:MM:dd HH:mm:ss", "yyyy-MM-dd", "yyyy:MM:dd",
+            ].map { DateText.formatter($0, in: zone) }
+        }
+    }
+
+    private static let shared = Mutex(Formatters(zone: .current))
+
+    /// The formatters for the Mac's time zone, made anew when it changes.
+    private static var formatters: Formatters {
+        let zone = TimeZone.current
+        return shared.withLock { formatters in
+            if formatters.zone != zone { formatters = Formatters(zone: zone) }
+            return formatters
+        }
+    }
+
+    /// `ISO8601DateFormatter` is not declared safe to share between threads.
+    private static let internetFormatters = Mutex(
+        [[.withInternetDateTime], [.withInternetDateTime, .withFractionalSeconds]].map { (options: ISO8601DateFormatter.Options) in
+            let f = ISO8601DateFormatter()
+            f.formatOptions = options
+            return f
+        })
+
+    private static func formatter(_ format: String, in zone: TimeZone) -> DateFormatter {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = format
+        f.timeZone = zone
         return f
     }
 
-    public static func display(_ date: Date, in zone: TimeZone = .current) -> String {
-        let f = formatter("yyyy-MM-dd HH:mm:ss")
-        f.timeZone = zone
-        return f.string(from: date)
+    public static func display(_ date: Date) -> String {
+        formatters.display.string(from: date)
+    }
+
+    public static func display(_ date: Date, in zone: TimeZone) -> String {
+        formatter("yyyy-MM-dd HH:mm:ss", in: zone).string(from: date)
     }
 
     /// The time zone a date string's suffix names ("Z", "-04:00"), if it has one.
@@ -66,18 +105,10 @@ public enum DateText {
 
     public static func parse(_ text: String) -> Date? {
         let t = text.trimmingCharacters(in: .whitespaces)
-        for format in [
-            "yyyy-MM-dd HH:mm:ssXXXXX", "yyyy-MM-dd HH:mm:ss.SSSXXXXX", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm",
-            "yyyy:MM:dd HH:mm:ssXXXXX", "yyyy:MM:dd HH:mm:ss", "yyyy-MM-dd", "yyyy:MM:dd",
-        ] {
-            if let d = formatter(format).date(from: t) { return d }
-        }
-        for options: ISO8601DateFormatter.Options in [[.withInternetDateTime], [.withInternetDateTime, .withFractionalSeconds]] {
-            let f = ISO8601DateFormatter()
-            f.formatOptions = options
+        for f in formatters.inputs {
             if let d = f.date(from: t) { return d }
         }
-        return nil
+        return internetFormatters.withLock { $0.lazy.compactMap { $0.date(from: t) }.first }
     }
 
     private static let zoneSuffixRegex = try? NSRegularExpression(pattern: "(Z|[+-]\\d{2}:?\\d{2})$")

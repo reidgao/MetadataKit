@@ -426,15 +426,17 @@ struct PDFFile {
     // MARK: Byte search
 
     static func find(_ needle: [UInt8], in hay: [UInt8], from: Int, limit: Int) -> Int? {
-        guard let first = needle.first, from >= 0, from <= hay.count, limit >= 0 else { return nil }
+        guard from >= 0, from <= hay.count, limit >= 0 else { return nil }
         let end = min(hay.count - needle.count, from + min(limit, hay.count - from))
         guard from <= end else { return nil }
-        var k = from
-        while k <= end {
-            if hay[k] == first, Array(hay[k..<k + needle.count]) == needle { return k }
-            k += 1
-        }
-        return nil
+        return hay.withUnsafeBytes { find(needle, in: UnsafeRawBufferPointer(rebasing: $0[from..<end + needle.count])) }.map { from + $0 }
+    }
+
+    /// Whole documents are searched for markers, so this leaves the work to the C library.
+    static func find(_ needle: [UInt8], in hay: UnsafeRawBufferPointer) -> Int? {
+        guard !needle.isEmpty, let start = hay.baseAddress,
+              let match = needle.withUnsafeBytes({ memmem(start, hay.count, $0.baseAddress, $0.count) }) else { return nil }
+        return start.distance(to: match)
     }
 
     static func findLast(_ needle: [UInt8], in hay: [UInt8], within: Int) -> Int? {
@@ -442,7 +444,7 @@ struct PDFFile {
         var k = hay.count - needle.count
         let stop = max(0, hay.count - within)
         while k >= stop {
-            if hay[k] == first, Array(hay[k..<k + needle.count]) == needle { return k }
+            if hay[k] == first, hay[k..<k + needle.count].elementsEqual(needle) { return k }
             k -= 1
         }
         return nil

@@ -9,10 +9,25 @@ public enum HistoryCleaner {
         ["pdf", "docx", "docm", "dotx", "dotm"].contains(url.pathExtension.lowercased())
     }
 
+    /// Whether the file records earlier versions, tracked changes or comments, and they can be removed. The answer
+    /// is the one a full comparison gives, in the time a folder with thousands of files allows.
+    public static func hasRemovableHistory(_ url: URL) -> Bool {
+        guard supports(url), let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+        if url.pathExtension.lowercased() == "pdf" {
+            return PDFHistory.hasEarlierRevisions(data) && obstacle([UInt8](data)) == nil
+        }
+        guard let zip = try? ZipArchive(bytes: [UInt8](data)), let word = try? WordCleaner.inspect(zip) else { return false }
+        return word.recordedCount > 0
+    }
+
     /// Why this file's history can't be removed (it is signed or encrypted), or nil when it can.
     public static func obstacle(_ url: URL) -> MetadataError? {
-        guard url.pathExtension.lowercased() == "pdf", let bytes = try? [UInt8](Data(contentsOf: url)),
-              let pdf = try? PDFFile(bytes: bytes) else { return nil }
+        guard url.pathExtension.lowercased() == "pdf", let bytes = try? [UInt8](Data(contentsOf: url)) else { return nil }
+        return obstacle(bytes)
+    }
+
+    private static func obstacle(_ bytes: [UInt8]) -> MetadataError? {
+        guard let pdf = try? PDFFile(bytes: bytes) else { return nil }
         if pdf.isEncrypted { return .encryptedPDF }
         if pdf.isSigned { return .signedPDF }
         return nil

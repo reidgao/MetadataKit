@@ -1,6 +1,6 @@
 import Foundation
 
-/// One long-lived ExifTool process (`-stay_open`), fed commands through its standard input.
+/// One long-lived Perl process running ExifTool, fed commands through its standard input.
 ///
 /// Starting Perl and compiling ExifTool costs a few hundred milliseconds, and opening or saving a file
 /// runs several commands. They share a process that stays up while it is in use and exits after a short
@@ -49,9 +49,41 @@ final class ExifToolProcess: @unchecked Sendable {
         [script.path, "-config", "", "-stay_open", "True", "-@", "-"]
     }
 
+    /// Arguments of the process that answers which tags ExifTool can write.
+    static func checkerArguments(script: URL) -> [String] {
+        ["-I", script.deletingLastPathComponent().appendingPathComponent("lib").path, "-e", checker]
+    }
+
+    /// Runs ExifTool's own validation, without a file, in the same exchange a `-stay_open` worker uses. Each
+    /// argument is a "Group:Tag" pair, printed back when it can be written; `-listw` prints every writable name.
+    /// `configFile = ''` must be set before the module loads, or it reads `.ExifTool_config`.
+    private static let checker = #"""
+        BEGIN { $Image::ExifTool::configFile = '' }
+        use Image::ExifTool;
+        $| = 1;
+        my @asked;
+        while (defined(my $line = <STDIN>)) {
+            chomp $line;
+            $line =~ s/^#\[CSTR\]//;
+            if ($line eq '-echo4') { <STDIN>; next }
+            if ($line !~ /^-execute(\d+)$/) { push @asked, $line; next }
+            my $id = $1;
+            my $et = Image::ExifTool->new;
+            my @answer;
+            for my $ask (@asked) {
+                if ($ask eq '-listw') { push @answer, Image::ExifTool::GetWritableTags(); next }
+                my ($accepted) = $et->SetNewValue($ask);
+                push @answer, $ask if $accepted;
+            }
+            @asked = ();
+            print map({ "$_\n" } @answer), "{ready$id}\n";
+            print STDERR "{status$id:0}\n";
+        }
+        """#
+
     private static let newline = UInt8(ascii: "\n")
 
-    private let script: URL
+    private let arguments: [String]
     private let queue = DispatchQueue(label: "MetadataKit.ExifToolProcess")
     private let activeLock = NSLock()
     // Protected by `activeLock` so task cancellation can immediately interrupt a slow read-only scan.
@@ -79,13 +111,18 @@ final class ExifToolProcess: @unchecked Sendable {
         }
     }
 
-    init(script: URL) {
-        self.script = script
+    /// - Parameter arguments: `workerArguments` or `checkerArguments`.
+    init(arguments: [String]) {
+        self.arguments = arguments
     }
 
     deinit {
         if let running { Self.end(running) }
     }
+
+    /// Whether the process is up, so a command would start at once. Meant for between commands: it waits for
+    /// a running one.
+    var isRunning: Bool { queue.sync { running?.process.isRunning == true } }
 
     /// Runs one ExifTool command. When `cancellable` is `true` (used for read-only batch scans),
     /// cancelling the enclosing Swift `Task` immediately terminates the child Perl process so switching
@@ -240,7 +277,7 @@ final class ExifToolProcess: @unchecked Sendable {
         let process = Process()
         let input = Pipe(), output = Pipe(), errors = Pipe()
         process.executableURL = Self.perl
-        process.arguments = Self.workerArguments(script: script)
+        process.arguments = arguments
         process.environment = Self.environment
         process.standardInput = input
         process.standardOutput = output

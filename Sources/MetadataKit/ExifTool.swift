@@ -12,19 +12,31 @@ public actor ExifTool {
 
     private let script: URL
     private var maxProcesses: Int
-    /// Long-lived ExifTool processes, started on demand, and how many commands each is running.
-    private var processes: [ExifToolProcess] = []
-    private var commandsInFlight: [ObjectIdentifier: Int] = [:]
+    /// Long-lived ExifTool processes waiting for a command, the most recently used one last.
+    private var idle: [ExifToolProcess] = []
+    /// How many exist: idle, running a command, or still starting.
+    private var processCount = 0
+    private var starting = 0
+    private static let startsAtOnce = 4
+    /// Commands waiting for a process, oldest first.
+    private var waiting: [CheckedContinuation<ExifToolProcess, Never>] = []
+
+    /// Answers which tags can be written. It is apart from the workers, so a long read never delays it.
+    private let checker: ExifToolProcess
+    private var checkerIsStarting = false
     private var writableNames: Set<String>?
     private var sortedWritableNames: [String]?
+    private var listing: Task<Set<String>, Error>?
     /// Whether ExifTool accepts "Group:Tag" (or "Group:all" for removing a group) for writing, by pair.
     private var writablePairs: [String: Bool] = [:]
+    private var check: Task<Void, Error>?
     /// Pairs a save accepted but left in a particular file, by file path.
     private var rejected: [String: Set<String>] = [:]
 
     public init(script: URL, maxProcesses: Int = ExifTool.maxParallelWorkers) {
         self.script = script
         self.maxProcesses = max(1, min(64, maxProcesses))
+        checker = ExifToolProcess(arguments: ExifToolProcess.checkerArguments(script: script))
     }
 
     /// Current runtime maximum number of parallel `-stay_open` ExifTool workers.
@@ -36,28 +48,17 @@ public actor ExifTool {
     /// Excess idle workers are shut down immediately; busy excess workers exit once their current command finishes.
     public func setMaxProcesses(_ limit: Int) {
         maxProcesses = max(1, min(64, limit))
-        trimExcessIdleProcesses()
+        let excess = min(idle.count, max(0, processCount - maxProcesses))
+        idle.removeFirst(excess)
+        processCount -= excess
+        startNeeded()
     }
 
-    /// Spawns and warms up up to `workers` Perl `-stay_open` processes concurrently plus the shared writable tag cache
-    /// so large batch scans hit peak throughput immediately instead of staggering Perl startup.
-    public func prewarm(workers count: Int? = nil) async {
-        guard FileManager.default.fileExists(atPath: script.path) else { return }
-        let target = min(max(1, count ?? maxProcesses), maxProcesses)
-        while processes.count < target {
-            processes.append(ExifToolProcess(script: script))
-        }
-        let snapshot = Array(processes.prefix(target))
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                _ = try? await self.tagNames()
-            }
-            for proc in snapshot {
-                group.addTask {
-                    _ = try? await proc.run(["-ver"])
-                }
-            }
-        }
+    /// Starts the two processes a first read needs. Starting Perl takes up to a second, so callers that can tell
+    /// that a read is coming save this time. Processes that nothing uses exit by themselves.
+    public func prepare() {
+        removeExited()
+        if processCount == 0 { startProcess() }
     }
 
     /// The version of the ExifTool this instance runs, as ExifTool reports it (for example "13.65").
@@ -168,12 +169,12 @@ public actor ExifTool {
     }
 
     func read(_ url: URL, strict: Bool = false, fastScan: Bool = false) async throws -> [Field] {
+        async let names = tagNames()
         let result = try await run(Self.readArguments(fastScan: fastScan) + [url.path], cancellable: true)
-        return try await fields(result, for: url, strict: strict, readOnly: false)
+        return try await fields(result, for: url, strict: strict, names: names)
     }
 
-    private func fields(_ result: Output, for url: URL, strict: Bool, readOnly: Bool) async throws -> [Field] {
-        let names: Set<String> = readOnly ? [] : try await tagNames()
+    private func fields(_ result: Output, for url: URL, strict: Bool, names: Set<String>) async throws -> [Field] {
         let parsed = try await Task.detached(priority: .userInitiated) {
             let first = try Self.checkedObject(result, ext: url.pathExtension.lowercased(), strict: strict)
             return Self.parseObjectEntries(first, writableTagNames: names)
@@ -195,9 +196,9 @@ public actor ExifTool {
         let names: Set<String>
         let output: Output
         do {
-            names = readOnly ? [] : try await tagNames()
-            if Task.isCancelled { return [:] }
+            async let writableNames: Set<String> = readOnly ? [] : tagNames()
             output = try await run(Self.readArguments(fastScan: fastScan) + urls.map(\.path), cancellable: true)
+            names = try await writableNames
         } catch is CancellationError {
             return [:]
         } catch {
@@ -285,9 +286,10 @@ public actor ExifTool {
             if Task.isCancelled { return [:] }
             do {
                 guard available > 0 else { throw MetadataError.tooLarge(detail: "ExifTool batch") }
+                async let names: Set<String> = readOnly ? [] : tagNames()
                 let output = try await run(Self.readArguments(fastScan: fastScan) + [url.path],
                                            cancellable: true, outputLimit: available)
-                let parsed = try await fields(output, for: url, strict: false, readOnly: readOnly)
+                let parsed = try await fields(output, for: url, strict: false, names: names)
                 available -= output.out.count
                 results[url] = .success(parsed)
             } catch is CancellationError {
@@ -301,15 +303,20 @@ public actor ExifTool {
 
     /// The "Group:Tag" pairs ExifTool accepts for writing, checked with its own validation and no file.
     func writable(_ pairs: [String]) async throws -> Set<String> {
-        let unknown = Array(Set(pairs.filter { writablePairs[$0] == nil }))
-        if !unknown.isEmpty {
-            // `configFile = ''` must be set before the module loads, or it reads `.ExifTool_config`.
-            let check = "BEGIN { $Image::ExifTool::configFile = '' } use Image::ExifTool; my $et = Image::ExifTool->new; for (@ARGV) { my ($n) = $et->SetNewValue($_); print \"$_\\n\" if $n }"
-            let lib = script.deletingLastPathComponent().appendingPathComponent("lib").path
-            let result = try await perl(["-I", lib, "-e", check, "--"] + unknown)
-            guard result.status == 0 else { throw MetadataError.exiftool(Self.problems(result.err).joined(separator: "\n")) }
-            let ok = Set(String(decoding: result.out, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init))
-            for pair in unknown { writablePairs[pair] = ok.contains(pair) }
+        while pairs.contains(where: { writablePairs[$0] == nil }) {
+            // Files read together mostly need the same answers, so the running check comes first.
+            if let check {
+                _ = await check.result
+                continue
+            }
+            let unknown = Array(Set(pairs.filter { writablePairs[$0] == nil }))
+            let task = Task {
+                defer { check = nil }
+                let accepted = Set(try await ask(unknown))
+                for pair in unknown { writablePairs[pair] = accepted.contains(pair) }
+            }
+            check = task
+            try await task.value
         }
         return Set(pairs.filter { writablePairs[$0] == true })
     }
@@ -400,13 +407,22 @@ public actor ExifTool {
 
     func tagNames() async throws -> Set<String> {
         if let writableNames { return writableNames }
-        let result = try await run(["-listw"])
-        let names = Set(
-            String(decoding: result.out, as: UTF8.self)
-                .split(whereSeparator: \.isNewline).dropFirst()
-                .flatMap { $0.split(separator: " ").map(String.init) })
-        writableNames = names
-        return names
+        if let listing { return try await listing.value }
+        let task = Task {
+            defer { listing = nil }
+            let names = Set(try await ask(["-listw"]))
+            writableNames = names
+            return names
+        }
+        listing = task
+        return try await task.value
+    }
+
+    /// The lines the checker answers with.
+    private func ask(_ questions: [String]) async throws -> [String] {
+        try requireScript()
+        let answer = try await checker.run(questions)
+        return String(decoding: answer.out, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
     }
 
     func sortedTagNames() async throws -> [String] {
@@ -432,81 +448,96 @@ public actor ExifTool {
             .map { $0.replacingOccurrences(of: "Error: ", with: "").replacingOccurrences(of: "Warning: ", with: "") }
     }
 
-    /// Runs an ExifTool command on a long-lived process: an idle one, a new one while fewer than
-    /// `maxProcesses` exist, otherwise the one with the shortest queue.
+    /// Runs an ExifTool command on the first long-lived process that is free.
     private func run(
         _ args: [String], cancellable: Bool = false, outputLimit: Int? = ExifToolProcess.readLimit
     ) async throws -> Output {
+        try requireScript()
+        if cancellable { try Task.checkCancellation() }
+        let process = await claimProcess()
+        if cancellable && Task.isCancelled {
+            release(process)
+            throw CancellationError()
+        }
+        do {
+            let output = try await process.run(args, cancellable: cancellable, outputLimit: outputLimit)
+            release(process)
+            return output
+        } catch {
+            discard()
+            throw error
+        }
+    }
+
+    private func requireScript() throws {
         guard FileManager.default.fileExists(atPath: script.path) else {
             throw MetadataError.exiftool("ExifTool script not found at \(script.path).")
         }
-        if cancellable && Task.isCancelled {
-            throw CancellationError()
-        }
-        let process = claimProcess()
-        let key = ObjectIdentifier(process)
-        commandsInFlight[key, default: 0] += 1
-        defer {
-            commandsInFlight[key, default: 1] -= 1
-            if processes.count > maxProcesses {
-                trimExcessIdleProcesses()
-            }
-        }
-        return try await process.run(args, cancellable: cancellable, outputLimit: outputLimit)
     }
 
-    private func claimProcess() -> ExifToolProcess {
-        func load(_ process: ExifToolProcess) -> Int { commandsInFlight[ObjectIdentifier(process), default: 0] }
-        if let idle = processes.first(where: { load($0) == 0 }) { return idle }
-        if processes.count >= maxProcesses, let least = processes.min(by: { load($0) < load($1) }) { return least }
-        let added = ExifToolProcess(script: script)
-        processes.append(added)
-        return added
-    }
-
-    private func trimExcessIdleProcesses() {
-        guard processes.count > maxProcesses else { return }
-        var idx = processes.count - 1
-        while processes.count > maxProcesses && idx >= 0 {
-            let p = processes[idx]
-            let key = ObjectIdentifier(p)
-            if commandsInFlight[key, default: 0] == 0 {
-                processes.remove(at: idx)
-                commandsInFlight.removeValue(forKey: key)
-            }
-            idx -= 1
+    /// An idle process, or else the first one to become free. Others are started while the pool has room, but
+    /// the command does not wait for one in particular: starting can take longer than the commands ahead.
+    private func claimProcess() async -> ExifToolProcess {
+        removeExited()
+        if let ready = idle.popLast() { return ready }
+        return await withCheckedContinuation {
+            waiting.append($0)
+            startNeeded()
         }
     }
 
-    /// Runs Perl once, for the checks that use ExifTool's library without its command line.
-    private func perl(_ args: [String]) async throws -> Output {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global().async {
-                let p = Process()
-                p.executableURL = ExifToolProcess.perl
-                p.arguments = args
-                p.environment = ExifToolProcess.environment
-                let out = Pipe(), err = Pipe()
-                p.standardOutput = out
-                p.standardError = err
-                p.standardInput = FileHandle.nullDevice
-                do { try p.run() } catch {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                nonisolated(unsafe) var errData = Data()
-                let group = DispatchGroup()
-                group.enter()
-                DispatchQueue.global().async {
-                    errData = err.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-                let outData = out.fileHandleForReading.readDataToEndOfFile()
-                group.wait()
-                p.waitUntilExit()
-                continuation.resume(returning: Output(out: outData, err: errData, status: p.terminationStatus))
-            }
+    /// Processes exit by themselves after a quiet spell.
+    private func removeExited() {
+        let alive = idle.filter(\.isRunning)
+        processCount -= idle.count - alive.count
+        idle = alive
+    }
+
+    /// Starts processes for the commands that wait. macOS may inspect new processes one after the other, so one
+    /// worker and the checker, which bring the first result, go ahead. The rest follow a few at a time.
+    private func startNeeded() {
+        let limit = checkerIsStarting || processCount == starting ? 1 : Self.startsAtOnce
+        while starting < min(limit, waiting.count), processCount < maxProcesses { startProcess() }
+    }
+
+    private func startProcess() {
+        if processCount == 0 { startChecker() }
+        processCount += 1
+        starting += 1
+        let process = ExifToolProcess(arguments: ExifToolProcess.workerArguments(script: script))
+        Task {
+            // A process that cannot start still answers a waiting command, which then reports why.
+            _ = try? await process.run(["-ver"])
+            starting -= 1
+            release(process)
+            startNeeded()
         }
+    }
+
+    private func startChecker() {
+        checkerIsStarting = true
+        Task {
+            _ = try? await checker.run([])
+            checkerIsStarting = false
+            startNeeded()
+        }
+    }
+
+    /// Hands a free process to the next command. One over the limit ends here, when its last reference goes.
+    private func release(_ process: ExifToolProcess) {
+        if processCount > maxProcesses {
+            processCount -= 1
+        } else if waiting.isEmpty {
+            idle.append(process)
+        } else {
+            waiting.removeFirst().resume(returning: process)
+        }
+    }
+
+    /// A process ended with its command, by failing or by being cancelled.
+    private func discard() {
+        processCount -= 1
+        startNeeded()
     }
 }
 

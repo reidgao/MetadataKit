@@ -72,6 +72,7 @@ enum PDFHistory {
     /// Lines of text per page compared; more than this is reported as one change per page.
     private static let maxLinesPerPage = 2000
     private static let maxChanges = 500
+    private static let pageBudget = 8192
 
     struct Snapshot {
         var properties: [String: String] = [:]
@@ -95,7 +96,7 @@ enum PDFHistory {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return (nil, []) }
         let ends = revisionEnds(in: data)
         guard !ends.isEmpty else { return (nil, []) }
-        var remainingPages = 8192
+        var remainingPages = pageBudget
         var changes: [Change] = []
         var versions: [HistoricalVersion] = []
         var previous: Snapshot?
@@ -134,6 +135,22 @@ enum PDFHistory {
         return (ChangeHistory(revisions: ends.count, changes: changes, totalChangeCount: count), versions)
     }
 
+    /// Whether `inspect` would find more than one revision. It opens them the same way but leaves their text
+    /// alone, which is what takes long in a document with many pages.
+    static func hasEarlierRevisions(_ data: Data) -> Bool {
+        let ends = revisionEnds(in: data)
+        guard ends.count > 1 else { return false }
+        var remainingPages = pageBudget
+        return ends.allSatisfy { end in
+            autoreleasepool {
+                guard !Task.isCancelled, let doc = PDFDocument(data: data.prefix(end)), !doc.isLocked, doc.pageCount > 0 else { return false }
+                guard doc.pageCount <= remainingPages else { return false }
+                remainingPages -= doc.pageCount
+                return (0..<doc.pageCount).allSatisfy { !Task.isCancelled && doc.page(at: $0) != nil }
+            }
+        }
+    }
+
     /// Where each genuine revision ends.
     /// - A linearized PDF's first-page section ends in "%%EOF" but is not a revision of its own, so it is skipped.
     /// - An ISO 32000-1 §7.5.8.4 hybrid-reference PDF (exported by Microsoft Word, LibreOffice, etc.) appends a
@@ -142,16 +159,19 @@ enum PDFHistory {
     static func revisionEnds(in data: Data) -> [Int] {
         let marker = Array("%%EOF".utf8)
         var rawEnds: [Int] = []
-        data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var i = 0
-            while i + marker.count <= bytes.count {
-                if bytes[i] == marker.first, bytes[i..<i + marker.count].elementsEqual(marker) {
-                    rawEnds.append(i + marker.count)
-                    if rawEnds.count > 1024 { return }
+        data.withUnsafeBytes { bytes in
+            // Allow cancellation even for a very large revision. Overlap by four bytes so a marker
+            // split between searches is found exactly once.
+            var from = 0
+            while bytes.count - from >= marker.count, rawEnds.count <= 1024, !Task.isCancelled {
+                let end = from + min(bytes.count - from, 1 << 20)
+                let slice = UnsafeRawBufferPointer(rebasing: bytes[from..<end])
+                if let next = PDFFile.find(marker, in: slice) {
+                    from += next + marker.count
+                    rawEnds.append(from)
+                } else {
+                    from = end - marker.count + 1
                 }
-                if i % 65536 == 0 && Task.isCancelled { return }
-                i += 1
             }
         }
         guard rawEnds.count <= 1024, !Task.isCancelled else { return [] }

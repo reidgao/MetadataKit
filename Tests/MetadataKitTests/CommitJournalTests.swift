@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import MetadataKit
 
@@ -33,9 +34,11 @@ import Testing
         }
 
         func begin(started: Date = Date()) throws -> CommitJournal {
-            try CommitJournal.begin(target: url, original: original, intendedModified: original.modified,
-                                    removing: [CommitJournalTests.attribute], newSize: original.size,
-                                    roots: [root], started: started)
+            let proposed = url.deletingLastPathComponent().appendingPathComponent("changed.docx")
+            try Data(repeating: 0xAA, count: bytes.count).write(to: proposed, options: .atomic)
+            return try CommitJournal.begin(target: url, original: original, intendedModified: original.modified,
+                                           removing: [CommitJournalTests.attribute: Array("url".utf8)], source: proposed,
+                                           roots: [root], started: started)
         }
 
         /// What a commit has done when it dies part way: some new bytes written, the attribute gone.
@@ -93,6 +96,80 @@ import Testing
         #expect(try scratch.entries().isEmpty)
     }
 
+    #if DEBUG
+    /// A full flush holds up every file operation on the volume, so a save has only the three its order depends on:
+    /// the journal before the original changes, the original before the journal says so, and that before the save
+    /// reports success. Each covers only what was handed over to the drive before it.
+    @Test func commitFlushesTheVolumeOnlyWhereTheOrderMatters() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let replacement = scratch.url.deletingLastPathComponent().appendingPathComponent("new.docx")
+        try Data("new contents".utf8).write(to: replacement)
+        let (url, root, bytes) = (scratch.url, scratch.root, scratch.bytes)
+        let steps = OSAllocatedUnfairLock(initialState: [String]())
+
+        try DiskFlush.$observer.withValue({ step, fd in
+            guard step == .full else {
+                steps.withLock { $0.append("hand over \(Self.name(of: fd) ?? "?")") }
+                return
+            }
+            let folder = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil))?.first
+            let state = folder.flatMap { try? CommitJournal.read($0) }?.state.rawValue ?? "none"
+            let contents = try? Data(contentsOf: url)
+            steps.withLock { $0.append("flush: journal \(state), \(contents == bytes ? "old" : "new") contents") }
+        }) {
+            try FileAttributes.commit(url, with: replacement, original: scratch.original,
+                                      edits: FileAttributes.SystemEdits(), backupRoots: [root])
+        }
+
+        #expect(steps.withLock(\.self) == [
+            "hand over original.docx", "hand over proposed", "hand over journal.tmp", "flush: journal writing, old contents",
+            "flush: journal writing, new contents",
+            "hand over journal.tmp", "flush: journal complete, new contents",
+        ])
+        #expect(try String(contentsOf: url, encoding: .utf8) == "new contents")
+    }
+
+    private static func name(of fd: Int32) -> String? {
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &path) == 0 else { return nil }
+        let bytes = path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self)).lastPathComponent
+    }
+    #endif
+
+    @Test func aFailedJournalCommitDoesNotReportSuccessOrDiscardTheBackup() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let replacement = scratch.url.deletingLastPathComponent().appendingPathComponent("new.docx")
+        try Data("new contents".utf8).write(to: replacement)
+        var blocked: URL?
+        do {
+            try FileAttributes.commit(scratch.url, with: replacement, original: scratch.original,
+                                      edits: FileAttributes.SystemEdits(), backupRoots: [scratch.root]) { journal in
+                // The first journal is durable. Stop the replacement being written after the original is flushed.
+                let pending = journal.directory.appendingPathComponent("journal.tmp")
+                try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: false)
+                blocked = pending
+            }
+            Issue.record("Reported success without persisting the completion record")
+        } catch MetadataError.originalKept(let path, _) {
+            #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == scratch.bytes)
+        }
+        try FileManager.default.removeItem(at: #require(blocked))
+        let report = CommitJournal.recover(roots: [scratch.root], now: Date())
+        #expect(report.restored == [scratch.url.standardizedFileURL])
+        #expect(try Data(contentsOf: scratch.url) == scratch.bytes)
+    }
+
+    @Test func anInvalidDescriptorCannotBeMaskedByFlushingAnotherFile() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let handle = try FileHandle(forWritingTo: scratch.url)
+        defer { try? handle.close() }
+        #expect(!DiskFlush.full(-1, or: handle.fileDescriptor))
+    }
+
     /// Recovery writes into the original too. If it dies part way, the original carries the date of
     /// that attempt, long after the save that left the journal, and the next launch must still put it back.
     @Test func recoveryInterruptedPartWayIsFinishedOnTheNextLaunch() throws {
@@ -112,8 +189,8 @@ import Testing
         let first = CommitJournal.recover(roots: [scratch.root], now: now) { target in
             let fd = open(target.path, O_RDWR | O_NOFOLLOW)
             defer { close(fd) }
-            let garbage = [UInt8](repeating: 0x55, count: 1024)
-            #expect(garbage.withUnsafeBytes { pwrite(fd, $0.baseAddress, $0.count, 0) } == 1024)
+            // A real recovery copies the original from its beginning, then dies before the suffix.
+            #expect(scratch.bytes.withUnsafeBytes { pwrite(fd, $0.baseAddress, 1024, 0) } == 1024)
             throw Killed()
         }
         #expect(first.restored.isEmpty)
@@ -145,6 +222,154 @@ import Testing
         #expect(try String(contentsOf: scratch.url, encoding: .utf8) == "the user's newer version")
         #expect(try scratch.entries().count == 1)
     }
+
+    @Test func retryableRecoveryFailureNeverExpiresTheOnlyGoodCopy() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        let later = Date().addingTimeInterval(CommitJournal.retention + Self.day)
+        let failed = CommitJournal.recover(roots: [scratch.root], now: later) { _ in
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        #expect(failed.retained == 1 && failed.swept == 0 && failed.restored.isEmpty)
+        #expect(try Data(contentsOf: journal.backupURL) == scratch.bytes)
+        let retried = CommitJournal.recover(roots: [scratch.root], now: later)
+        #expect(retried.restored == [scratch.url.standardizedFileURL])
+        #expect(try Data(contentsOf: scratch.url) == scratch.bytes)
+    }
+
+    @Test func recentSameSizeEditIsNotPartOfTheInterruptedSave() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        let laterEdit = Data(repeating: 0x42, count: scratch.bytes.count)
+        let handle = try FileHandle(forWritingTo: scratch.url)
+        try handle.write(contentsOf: laterEdit)
+        try handle.close()
+        let report = CommitJournal.recover(roots: [scratch.root], now: Date())
+        #expect(report.retained == 1 && report.restored.isEmpty)
+        #expect(try Data(contentsOf: scratch.url) == laterEdit)
+        #expect(try Data(contentsOf: journal.backupURL) == scratch.bytes)
+    }
+
+    @Test func sleepDuringAWriteDoesNotExpireARecognizablePartialCopy() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let now = Date()
+        let journal = try scratch.begin(started: now.addingTimeInterval(-Self.day))
+        // A long sleep can put the actual write outside the normal timestamp window.
+        try scratch.writePartially()
+        journal.release()
+        let interrupted = try Data(contentsOf: scratch.url)
+        let report = CommitJournal.recover(roots: [scratch.root], now: now.addingTimeInterval(CommitJournal.retention))
+        #expect(report.retained == 1 && report.swept == 0 && report.restored.isEmpty)
+        #expect(try Data(contentsOf: scratch.url) == interrupted)
+        #expect(try Data(contentsOf: journal.backupURL) == scratch.bytes)
+    }
+
+    @Test func changedDuringRecoveryIsNotReportedAsRestored() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        let replacement = Data("new document".utf8)
+        let report = CommitJournal.recover(roots: [scratch.root], now: Date()) { url in
+            try replacement.write(to: url, options: .atomic)
+        }
+        #expect(report.retained == 1 && report.restored.isEmpty)
+        #expect(try Data(contentsOf: scratch.url) == replacement)
+        #expect(try Data(contentsOf: journal.backupURL) == scratch.bytes)
+    }
+
+    @Test func missingBackupAttributeFailsBeforeTheFirstRestoreWrite() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        let interrupted = try Data(contentsOf: scratch.url)
+        #expect(removexattr(journal.backupURL.path, Self.attribute, 0) == 0)
+        let report = CommitJournal.recover(roots: [scratch.root], now: Date())
+        #expect(report.retained == 1 && report.restored.isEmpty)
+        #expect(try Data(contentsOf: scratch.url) == interrupted)
+        #expect(try Data(contentsOf: journal.backupURL) == scratch.bytes)
+    }
+
+    @Test func unreadableJournalIsNotMistakenForAnOrphan() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        try Data("{".utf8).write(to: journal.directory.appendingPathComponent(CommitJournal.journalName))
+        let later = Date().addingTimeInterval(CommitJournal.retention + Self.day)
+        let report = CommitJournal.recover(roots: [scratch.root], now: later)
+        #expect(report.retained == 1 && report.swept == 0)
+        #expect(try Data(contentsOf: journal.backupURL) == scratch.bytes)
+    }
+
+    @Test func restoresBothGrowthAndTruncationAcrossBufferBoundaries() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let source = scratch.url.deletingLastPathComponent().appendingPathComponent("proposal")
+        for (oldSize, newSize) in [(8, 1_200_000), (1_300_000, 14), (1_300_000, 0)] {
+            let old = Data(repeating: 0x41, count: oldSize)
+            let new = Data(repeating: 0x42, count: newSize)
+            try old.write(to: scratch.url)
+            try new.write(to: source)
+            let original = try FileAttributes.times(scratch.url, requireRegular: true)
+            let journal = try CommitJournal.begin(target: scratch.url, original: original,
+                intendedModified: original.modified, removing: [:], source: source, roots: [scratch.root])
+            let handle = try FileHandle(forWritingTo: scratch.url)
+            try handle.write(contentsOf: new)
+            try handle.truncate(atOffset: UInt64(new.count))
+            try handle.close()
+            journal.release()
+            let report = CommitJournal.recover(roots: [scratch.root], now: Date())
+            #expect(report.restored == [scratch.url.standardizedFileURL])
+            #expect(try Data(contentsOf: scratch.url) == old)
+        }
+    }
+
+    @Test func preservesAnAttributeChangedAfterTheCrash() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        #expect(setxattr(scratch.url.path, Self.attribute, "new", 3, 0, 0) == 0)
+        let report = CommitJournal.recover(roots: [scratch.root], now: Date())
+        #expect(report.retained == 1 && report.restored.isEmpty)
+        var remaining = 3
+        #expect(try FileAttributes.xattrValue(scratch.url.path, Self.attribute, remaining: &remaining) == Array("new".utf8))
+    }
+
+    #if DEBUG
+    @Test func recoveryIsSealedAfterFlushingAndBeforeCleanup() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        let directory = journal.directory
+        let records = OSAllocatedUnfairLock(initialState: [String]())
+        let report = DiskFlush.$observer.withValue({ step, _ in
+            guard step == .full else { return }
+            let state = try? CommitJournal.read(directory).state.rawValue
+            records.withLock { $0.append(state ?? "missing") }
+        }) {
+            CommitJournal.recover(roots: [scratch.root], now: Date())
+        }
+        #expect(records.withLock(\.self) == ["writing", "writing", "complete"])
+        #expect(report.restored == [scratch.url.standardizedFileURL])
+        #expect(try scratch.entries().isEmpty)
+    }
+    #endif
 
     @Test func fileEditedInPlaceLongAfterTheCrashIsNotClobbered() throws {
         let scratch = try Scratch()

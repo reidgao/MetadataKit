@@ -40,13 +40,14 @@ public struct BatchFilePlan: Equatable, Sendable {
 }
 
 /// Pure, deterministic planner converting batch removal rules or a `MetadataTemplate` into a `Changes` payload
-/// tailored to each file's actual loaded sections and format constraints.
+/// tailored to each file's actual loaded sections and format constraints. It never opens the file: whether
+/// there is history to remove comes from `HistoryCleaner.hasRemovableHistory` or an inspection.
 public enum BatchPlanner {
-    /// Plans a batch metadata removal for a single file based on its already-loaded sections and history.
+    /// Plans a batch metadata removal for a single file based on its already-loaded sections.
     public static func planRemoval(
         url: URL,
         sections: [FieldSection],
-        history: ChangeHistory?,
+        hasRemovableHistory: Bool,
         mode: BatchRemoveMode
     ) -> BatchFilePlan {
         var deletions: Set<FieldID> = []
@@ -95,10 +96,7 @@ public enum BatchPlanner {
             }
         }
 
-        let canCleanHistory = wantsHistoryRemoval
-            && HistoryCleaner.supports(url)
-            && HistoryCleaner.obstacle(url) == nil
-            && history?.hasRecordedChanges == true
+        let canCleanHistory = hasRemovableHistory && wantsHistoryRemoval
 
         let changes = Changes(deletions: deletions, removeHistory: canCleanHistory)
         return BatchFilePlan(
@@ -115,18 +113,18 @@ public enum BatchPlanner {
     public static func planTemplate(
         url: URL,
         sections: [FieldSection],
-        history: ChangeHistory?,
+        hasRemovableHistory: Bool,
         template: MetadataTemplate,
         conflictOverride: TemplateConflictPolicy? = nil
     ) -> BatchFilePlan {
-        planTemplate(url: url, sections: sections, history: history, template: template,
+        planTemplate(url: url, sections: sections, hasRemovableHistory: hasRemovableHistory, template: template,
                      conflictOverride: conflictOverride, preset: nil)
     }
 
     static func planTemplate(
         url: URL,
         sections: [FieldSection],
-        history: ChangeHistory?,
+        hasRemovableHistory: Bool,
         template: MetadataTemplate,
         conflictOverride: TemplateConflictPolicy?,
         preset: BatchFilePlan?
@@ -142,7 +140,7 @@ public enum BatchPlanner {
             let stripPlan = planRemoval(
                 url: url,
                 sections: sections,
-                history: history,
+                hasRemovableHistory: hasRemovableHistory,
                 mode: .categories(template.stripCategories, removeHistory: false)
             )
             deletions.formUnion(stripPlan.changes.deletions)
@@ -184,10 +182,7 @@ public enum BatchPlanner {
             }
         }
 
-        let canCleanHistory = (template.removeHistory || preset?.removesHistory == true)
-            && HistoryCleaner.supports(url)
-            && HistoryCleaner.obstacle(url) == nil
-            && history?.hasRecordedChanges == true
+        let canCleanHistory = hasRemovableHistory && (template.removeHistory || preset?.removesHistory == true)
 
         let changes = Changes(edits: edits, deletions: deletions, additions: additions, removeHistory: canCleanHistory)
         return BatchFilePlan(

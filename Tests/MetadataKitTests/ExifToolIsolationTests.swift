@@ -51,7 +51,7 @@ import Testing
             "HOME": trap.path,
         ]
         try await Self.withEnvironment(hostile) {
-            // A fresh instance, so both the `-stay_open` worker and the one-shot writable() check start
+            // A fresh instance, so both the `-stay_open` worker and the writable() check start
             // under the hostile environment.
             let exiftool = ExifTool(script: Support.exiftoolScript, maxProcesses: 1)
             let url = try Support.copy("ExifTool.jpg")
@@ -85,7 +85,7 @@ import Testing
         #expect(!fm.fileExists(atPath: marker.path), ".ExifTool_config beside the script ran inside ExifTool's Perl")
     }
 
-    /// The one-shot writable() check runs `perl -e`, for which ExifTool looks for `.ExifTool_config` in the
+    /// The writable() check runs `perl -e`, for which ExifTool looks for `.ExifTool_config` in the
     /// current directory, the folder the `metadata` command was started in. That folder can hold untrusted files.
     @Test func configFileInTheWorkingDirectoryIsIgnoredByTheWritableCheck() async throws {
         let fm = FileManager.default

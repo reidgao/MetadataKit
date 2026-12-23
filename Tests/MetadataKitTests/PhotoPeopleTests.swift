@@ -68,7 +68,7 @@ import Testing
         #expect(peopleFinding.removable.contains(personField.id))
         #expect(peopleFinding.removable.contains(regionField.id))
 
-        let plan = BatchPlanner.planRemoval(url: url, sections: sections, history: nil, mode: .categories([.people], removeHistory: false))
+        let plan = BatchPlanner.planRemoval(url: url, sections: sections, hasRemovableHistory: false, mode: .categories([.people], removeHistory: false))
         #expect(plan.changes.deletions.contains(personField.id))
         #expect(plan.changes.deletions.contains(regionField.id))
         _ = try await MetadataFile.save(url, plan.changes, exiftool: Support.exiftool)

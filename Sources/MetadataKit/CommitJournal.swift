@@ -12,9 +12,8 @@ import os
 /// `recoverInterrupted()` puts the original back on the next launch.
 ///
 /// Backups live in `~/Library/Application Support/Metadata/Backups/<UUID>/` (the temporary folder's
-/// `MetadataBackups` when that is not writable). They exist only while a save runs. Ones left by a
-/// finished save are removed on the next launch, and ones that could not be restored, because the
-/// file was replaced, moved or edited since, are removed after `retention`.
+/// `MetadataBackups` when that is not writable). A completed transaction can be swept on launch.
+/// A failed recovery keeps its evidence for retry, even when the volume has been offline for days.
 public final class CommitJournal {
     public struct Report: Sendable, Equatable {
         /// Originals put back after an interrupted save.
@@ -37,12 +36,14 @@ public final class CommitJournal {
     struct Entry: Codable, Equatable {
         enum State: String, Codable { case writing, complete }
 
-        var version = 1
+        var version = 2
         var state: State
         /// Absolute path of the original being saved.
         var original: String
         /// File name of the copy of the original, inside the journal's folder.
         var backup: String
+        var backupToken: String
+        var proposalToken: String?
         var device: Int32
         var inode: UInt64
         var volume: String?
@@ -59,13 +60,16 @@ public final class CommitJournal {
         /// When recovery last began writing the backup back, so a recovery that was itself
         /// interrupted is finished on the next launch.
         var restoring: Date?
+        /// The next recovery may itself stop after publishing its record but before writing.
+        var beforeRestore: Stamp?
     }
 
-    /// How long a backup that could not be restored is kept before it is removed.
+    /// Grace period for abandoned preparations and superseded versions only.
     public static let retention: TimeInterval = 7 * 24 * 60 * 60
 
     static let journalName = "journal.json"
     private static let pendingName = "journal.tmp"
+    private static let proposalName = "proposed"
     private static let maxJournalSize = 1 << 20
     /// Clock difference tolerated between the journal and the file's modification date.
     private static let startSlack: TimeInterval = 5
@@ -83,6 +87,9 @@ public final class CommitJournal {
 
     let directory: URL
     let backupURL: URL
+    var proposalURL: URL? {
+        entry.proposalToken == nil ? nil : directory.appendingPathComponent(Self.proposalName)
+    }
     private var entry: Entry
     private var lock: Int32
 
@@ -115,50 +122,74 @@ public final class CommitJournal {
 
     // MARK: Writing
 
-    /// Copies the original into a new backup folder and records the save, flushing both, before
-    /// anything is written to the original. The folder stays locked until `finish()` or `release()`.
+    /// Keep both inputs to the forward copy. A size and modification time alone cannot tell
+    /// a partially written file from another editor's in-place save after the crash.
     static func begin(target: URL, original: FileAttributes.Times, intendedModified: timespec,
-                      removing: [String], newSize: Int64, roots: [URL] = backupRoots(),
+                      removing: [String: [UInt8]], source: URL?, roots: [URL] = backupRoots(),
                       started: Date = Date()) throws -> CommitJournal {
         let (directory, lock) = try createDirectory(in: roots)
-        let backup = directory.appendingPathComponent(target.lastPathComponent)
-        let journal = CommitJournal(
-            directory: directory, backupURL: backup,
-            entry: Entry(state: .writing, original: target.standardizedFileURL.path, backup: backup.lastPathComponent,
-                         device: original.device, inode: UInt64(original.inode), volume: volumeIdentifier(target),
-                         size: original.size, newSize: newSize, created: original.created,
-                         modified: Stamp(original.modified), accessed: Stamp(original.accessed),
-                         intendedModified: Stamp(intendedModified), removing: removing, started: started),
-            lock: lock)
+        let name = target.pathExtension.isEmpty ? "original" : "original." + target.pathExtension
+        let backup = directory.appendingPathComponent(name)
+        let proposal = directory.appendingPathComponent(proposalName)
         do {
             try FileManager.default.copyItem(at: target, to: backup)
             let copy = try FileAttributes.times(backup, requireRegular: true)
-            guard copy.size == original.size else { throw MetadataError.unreadable(detail: "Incomplete backup") }
-            try flush(backup)
-            try journal.write()
+            guard copy.size == original.size, let backupToken = copy.fingerprint?.token else {
+                throw MetadataError.unreadable(detail: "Incomplete backup")
+            }
+            let names = removing.keys.sorted()
+            guard try attributes(names, in: backup) == removing else {
+                throw MetadataError.unreadable(detail: "Incomplete backup attributes")
+            }
+            try handOver(backup)
+            var newSize = original.size
+            var proposalToken: String?
+            if let source {
+                let input = try FileAttributes.times(source, requireRegular: true)
+                try FileManager.default.copyItem(at: source, to: proposal)
+                let saved = try FileAttributes.times(proposal, requireRegular: true)
+                guard input.size == saved.size, let token = saved.fingerprint?.token else {
+                    throw MetadataError.unreadable(detail: "Incomplete staged file")
+                }
+                newSize = saved.size
+                proposalToken = token
+                try handOver(proposal)
+            }
+            let entry = Entry(state: .writing, original: target.standardizedFileURL.path, backup: name,
+                              backupToken: backupToken, proposalToken: proposalToken,
+                              device: original.device, inode: UInt64(original.inode), volume: volumeIdentifier(target),
+                              size: original.size, newSize: newSize, created: original.created,
+                              modified: Stamp(original.modified), accessed: Stamp(original.accessed),
+                              intendedModified: Stamp(intendedModified), removing: names, started: started)
+            try store(entry, in: directory, syncing: lock)
+            return CommitJournal(directory: directory, backupURL: backup, entry: entry, lock: lock)
         } catch {
-            journal.finish()
+            _ = remove(directory)
+            close(lock)
             throw error
         }
-        return journal
     }
 
     /// Records that the original is fully written and flushed; the backup is no longer needed.
     func markComplete() throws {
-        entry.state = .complete
-        try write()
+        guard entry.state != .complete else { return }
+        var completed = entry
+        completed.state = .complete
+        try Self.store(completed, in: directory, syncing: lock)
+        entry = completed
     }
 
     /// Marks the save complete and removes the backup.
     func finish() {
         guard lock >= 0 else { return }
+        defer { release() }
         do { try markComplete() } catch {
             Self.log.error("Could not mark a save complete: \(error.localizedDescription, privacy: .public)")
+            return
         }
         do { try FileManager.default.removeItem(at: directory) } catch {
             Self.log.error("Could not remove a backup: \(error.localizedDescription, privacy: .public)")
         }
-        release()
     }
 
     /// Leaves the journal as it is on disk, for recovery on the next launch.
@@ -166,10 +197,6 @@ public final class CommitJournal {
         guard lock >= 0 else { return }
         close(lock)
         lock = -1
-    }
-
-    private func write() throws {
-        try Self.store(entry, in: directory, syncing: lock)
     }
 
     /// Replaces the journal in `directory` atomically and flushes it; `lock` is the folder's descriptor.
@@ -188,12 +215,11 @@ public final class CommitJournal {
                 done += n
             }
         }
-        guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(pending) }
-        guard rename(pending.path, directory.appendingPathComponent(journalName).path) == 0 else {
+        guard DiskFlush.handOver(fd), rename(pending.path, directory.appendingPathComponent(journalName).path) == 0 else {
             throw posixError(pending)
         }
-        // A directory flush is not supported everywhere; the file flushes above already order it on APFS.
-        _ = fcntl(lock, F_FULLFSYNC) == 0 || fsync(lock) == 0
+        // This makes the new name permanent, and with it the journal and the backup, which were handed over before.
+        guard DiskFlush.full(lock, or: fd) else { throw posixError(pending) }
     }
 
     private static func createDirectory(in roots: [URL]) throws -> (URL, Int32) {
@@ -258,13 +284,16 @@ public final class CommitJournal {
         case retained
     }
 
+    private enum RecoveryError: Error { case superseded, changed, incomplete }
+
     private static func handle(_ dir: URL, lock: Int32, now: Date, retention: TimeInterval,
                                beforeRestoring: ((URL) throws -> Void)?) -> Outcome {
-        guard let entry = try? read(dir) else {
-            // No journal: a folder from an older version, or a save that died before writing one,
-            // in which case the original was never touched.
+        var st = stat()
+        if lstat(dir.appendingPathComponent(journalName).path, &st) != 0, errno == ENOENT {
+            // A crash before publishing the first journal cannot have touched the original.
             return age(of: dir).map { now.timeIntervalSince($0) > retention } == true ? .swept : .retained
         }
+        guard let entry = try? read(dir), entry.version == 2 else { return .retained }
         if entry.state == .complete { return .swept }
         do {
             let url = URL(fileURLWithPath: entry.original)
@@ -272,9 +301,11 @@ public final class CommitJournal {
             log.notice("Restored \(url.path, privacy: .private) after an interrupted save")
             _ = remove(dir)
             return .restored(url)
+        } catch RecoveryError.superseded {
+            return now.timeIntervalSince(entry.started) > retention ? .swept : .retained
         } catch {
             log.error("Left an interrupted save alone: \(error.localizedDescription, privacy: .public)")
-            return now.timeIntervalSince(entry.started) > retention ? .swept : .retained
+            return .retained
         }
     }
 
@@ -292,8 +323,12 @@ public final class CommitJournal {
     private static func restore(_ entry: Entry, in dir: URL, lock: Int32,
                                 beforeRestoring: ((URL) throws -> Void)?) throws {
         let backup = dir.appendingPathComponent(entry.backup)
-        let saved = try FileAttributes.times(backup, requireRegular: true)
-        guard saved.size == entry.size else { throw MetadataError.unreadable(detail: "Incomplete backup") }
+        guard FileFingerprint(backup)?.token == entry.backupToken else { throw RecoveryError.incomplete }
+        let proposal = dir.appendingPathComponent(proposalName)
+        if let token = entry.proposalToken {
+            guard FileFingerprint(proposal)?.token == token else { throw RecoveryError.incomplete }
+        }
+        let savedAttributes = try attributes(entry.removing, in: backup)
         let url = URL(fileURLWithPath: entry.original)
         var coordinatorError: NSError?
         var result: Result<Void, Error>?
@@ -304,38 +339,117 @@ public final class CommitJournal {
                 defer { close(fd) }
                 var st = stat()
                 guard fstat(fd, &st) == 0 else { throw posixError(target) }
-                guard isInterruptedWrite(st, volume: volumeIdentifier(target), of: entry) else {
-                    throw MetadataError.writeFailed(file: target.lastPathComponent, code: ESTALE)
+                guard let observed = FileFingerprint(descriptor: fd) else { throw RecoveryError.changed }
+                guard matchesTarget(st, volume: volumeIdentifier(target), of: entry),
+                      try matchesCopy(fd, size: st.st_size, backup: backup,
+                                      proposed: entry.proposalToken == nil ? nil : proposal) else {
+                    throw RecoveryError.superseded
+                }
+                // A long system sleep or stalled drive can move a real interrupted copy
+                // outside our clock window. Its backup is still needed, even after a week.
+                guard matchesWriteTime(st, of: entry) else { throw RecoveryError.changed }
+                for (name, bytes) in savedAttributes {
+                    if fgetxattr(fd, name, nil, 0, 0, 0) < 0 {
+                        guard errno == ENOATTR else { throw posixError(target) }
+                    } else {
+                        var remaining = bytes.count
+                        guard try FileAttributes.xattrValue(target.path, name, remaining: &remaining) == bytes else {
+                            throw RecoveryError.changed
+                        }
+                    }
                 }
                 // Recorded before the first byte goes back, so this attempt's dates still match next time.
                 var attempt = entry
                 attempt.restoring = Date()
+                attempt.beforeRestore = Stamp(st.st_mtimespec)
                 try store(attempt, in: dir, syncing: lock)
                 try beforeRestoring?(target)
-                try FileAttributes.copyContents(of: backup, into: fd, url: target)
-                for name in entry.removing {
-                    let size = getxattr(backup.path, name, nil, 0, 0, XATTR_NOFOLLOW)
-                    guard size >= 0 else { continue }
-                    var value = [UInt8](repeating: 0, count: size)
-                    guard getxattr(backup.path, name, &value, size, 0, XATTR_NOFOLLOW) == size,
-                          fsetxattr(fd, name, value, size, 0, 0) == 0 else { throw posixError(target) }
+                guard FileFingerprint(target) == observed, FileFingerprint(descriptor: fd) == observed,
+                      FileFingerprint(backup)?.token == entry.backupToken else { throw RecoveryError.changed }
+                if entry.proposalToken != nil {
+                    try FileAttributes.copyContents(of: backup, into: fd, url: target)
+                }
+                for (name, value) in savedAttributes {
+                    guard value.withUnsafeBytes({ fsetxattr(fd, name, $0.baseAddress, $0.count, 0, 0) }) == 0 else {
+                        throw posixError(target)
+                    }
                 }
                 let times = FileAttributes.Times(
                     created: entry.created, modified: entry.modified.timespec, accessed: entry.accessed.timespec,
                     changed: timespec(), device: entry.device, inode: ino_t(entry.inode), mode: st.st_mode,
                     size: entry.size, fingerprint: nil)
                 try FileAttributes.restoreTimes(fd, url: target, original: times, edits: FileAttributes.SystemEdits())
-                guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(target) }
+                guard DiskFlush.full(fd) else { throw posixError(target) }
+                var current = stat()
+                guard lstat(target.path, &current) == 0, current.st_ino == st.st_ino,
+                      current.st_dev == st.st_dev else { throw RecoveryError.changed }
+                // A crash or cleanup failure must never replay a finished recovery over later edits.
+                attempt.state = .complete
+                try store(attempt, in: dir, syncing: lock)
             }
         }
         if let result { return try result.get() }
         throw coordinatorError ?? MetadataError.writeFailed(file: url.lastPathComponent, code: EIO)
     }
 
-    /// The same file on the same volume, with a size between the old and new contents, and a
-    /// modification date the interrupted save could have left: untouched, the one it sets at the end,
-    /// or one from while it was writing. A file replaced, moved or edited later fails this.
-    static func isInterruptedWrite(_ st: stat, volume: String?, of entry: Entry) -> Bool {
+    private static func attributes(_ names: [String], in file: URL) throws -> [String: [UInt8]] {
+        var remaining = FileAttributes.maxAttributeBytes
+        var values: [String: [UInt8]] = [:]
+        for name in names {
+            values[name] = try FileAttributes.xattrValue(file.path, name, remaining: &remaining)
+        }
+        return values
+    }
+
+    /// Forward writes and rollback both copy from byte zero. The only possible layout
+    /// is a restored prefix, a run of proposed bytes and an untouched original suffix.
+    /// Compare in bounded chunks, including when either file grows or shrinks.
+    private static func matchesCopy(_ fd: Int32, size: off_t, backup: URL, proposed: URL?) throws -> Bool {
+        let current = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let original = try FileHandle(forReadingFrom: backup)
+        defer { try? original.close() }
+        let replacement = try proposed.map { try FileHandle(forReadingFrom: $0) }
+        defer { try? replacement?.close() }
+        var remaining = size
+        enum Part { case restored, proposed, untouched }
+        var part = Part.restored
+        while remaining > 0 {
+            let count = Int(min(remaining, 1 << 20))
+            guard let bytes = try current.read(upToCount: count), bytes.count == count else {
+                throw RecoveryError.incomplete
+            }
+            let old = try original.read(upToCount: count) ?? Data()
+            let new = try replacement?.read(upToCount: count) ?? Data()
+            remaining -= off_t(count)
+            // Only the chunks crossing a copy boundary need per-byte comparisons.
+            if part != .proposed && bytes == old { continue }
+            if part != .untouched && bytes == new {
+                part = .proposed
+                continue
+            }
+            if part == .proposed && bytes == old {
+                part = .untouched
+                continue
+            }
+            for i in bytes.indices {
+                let fromOld = i < old.count && bytes[i] == old[i]
+                let fromNew = i < new.count && bytes[i] == new[i]
+                switch part {
+                case .restored where !fromOld:
+                    guard fromNew else { return false }
+                    part = .proposed
+                case .proposed where !fromNew:
+                    guard fromOld else { return false }
+                    part = .untouched
+                case .untouched where !fromOld: return false
+                default: break
+                }
+            }
+        }
+        return true
+    }
+
+    private static func matchesTarget(_ st: stat, volume: String?, of entry: Entry) -> Bool {
         guard st.st_mode & S_IFMT == S_IFREG, UInt64(st.st_ino) == entry.inode else { return false }
         if let recorded = entry.volume, let volume {
             guard recorded == volume else { return false }
@@ -343,9 +457,12 @@ public final class CommitJournal {
             guard st.st_dev == entry.device else { return false }
         }
         let size = Int64(st.st_size)
-        guard size >= min(entry.size, entry.newSize), size <= max(entry.size, entry.newSize) else { return false }
+        return size >= min(entry.size, entry.newSize) && size <= max(entry.size, entry.newSize)
+    }
+
+    private static func matchesWriteTime(_ st: stat, of entry: Entry) -> Bool {
         let modified = Stamp(st.st_mtimespec)
-        if modified == entry.modified || modified == entry.intendedModified { return true }
+        if modified == entry.modified || modified == entry.intendedModified || modified == entry.beforeRestore { return true }
         let window = baseWriteWindow + Double(max(entry.size, entry.newSize)) / slowestWriteRate
         return [entry.started, entry.restoring].contains { start in
             guard let start else { return false }
@@ -386,11 +503,11 @@ public final class CommitJournal {
         try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
     }
 
-    private static func flush(_ url: URL) throws {
+    private static func handOver(_ url: URL) throws {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw posixError(url) }
         defer { close(fd) }
-        guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw posixError(url) }
+        guard DiskFlush.handOver(fd) else { throw posixError(url) }
     }
 
     private static func posixError(_ url: URL) -> Error {

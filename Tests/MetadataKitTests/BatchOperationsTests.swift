@@ -37,7 +37,7 @@ struct BatchOperationsTests {
 
     @Test func batchRemoveAllTargetsDeletableGroupsOnly() {
         let url = URL(fileURLWithPath: "/tmp/harbor.jpg")
-        let plan = BatchPlanner.planRemoval(url: url, sections: photoSections(), history: nil, mode: .allMetadata(removeHistory: false))
+        let plan = BatchPlanner.planRemoval(url: url, sections: photoSections(), hasRemovableHistory: false, mode: .allMetadata(removeHistory: false))
         #expect(plan.changes.deletions.contains(FieldID(group: "XMP-dc", name: "all")))
         #expect(plan.changes.deletions.contains(FieldID(group: "IFD0", name: "all")))
         #expect(plan.changes.deletions.contains(FieldID(group: "GPS", name: "all")))
@@ -47,7 +47,7 @@ struct BatchOperationsTests {
 
     @Test func batchRemoveByCategoryTargetsLocationAndSoftwareOnly() {
         let url = URL(fileURLWithPath: "/tmp/harbor.jpg")
-        let plan = BatchPlanner.planRemoval(url: url, sections: photoSections(), history: nil, mode: .categories([.location, .software], removeHistory: false))
+        let plan = BatchPlanner.planRemoval(url: url, sections: photoSections(), hasRemovableHistory: false, mode: .categories([.location, .software], removeHistory: false))
         #expect(plan.changes.deletions.contains(FieldID(group: "GPS", name: "all")))
         #expect(plan.changes.deletions.contains(FieldID(group: "IFD0", name: "Software")))
         #expect(!plan.changes.deletions.contains(FieldID(group: "XMP-dc", name: "Creator")))
@@ -66,7 +66,7 @@ struct BatchOperationsTests {
         )
 
         let pdfURL = URL(fileURLWithPath: "/tmp/lease.pdf")
-        let pdfPlan = BatchPlanner.planTemplate(url: pdfURL, sections: pdfSections(), history: nil, template: template)
+        let pdfPlan = BatchPlanner.planTemplate(url: pdfURL, sections: pdfSections(), hasRemovableHistory: false, template: template)
         #expect(pdfPlan.changes.edits[FieldID(group: "PDF", name: "Author")] == "Okafor Studio")
         // PDF:Creator is software (Word), so .author must NOT overwrite it and .software strip MUST delete it.
         #expect(pdfPlan.changes.edits[FieldID(group: "PDF", name: "Creator")] == nil)
@@ -86,7 +86,7 @@ struct BatchOperationsTests {
         )
 
         let jpgURL = URL(fileURLWithPath: "/tmp/harbor.jpg")
-        let plan = BatchPlanner.planTemplate(url: jpgURL, sections: photoSections(), history: nil, template: template)
+        let plan = BatchPlanner.planTemplate(url: jpgURL, sections: photoSections(), hasRemovableHistory: false, template: template)
         // Creator already has "Mira" -> skipped; Rights is empty -> filled!
         #expect(plan.changes.edits[FieldID(group: "XMP-dc", name: "Creator")] == nil)
         #expect(plan.changes.edits[FieldID(group: "XMP-dc", name: "Rights")] == "© 2026 Studio")
@@ -103,7 +103,7 @@ struct BatchOperationsTests {
         )
 
         let jpgURL = URL(fileURLWithPath: "/tmp/harbor.jpg")
-        let plan = BatchPlanner.planTemplate(url: jpgURL, sections: photoSections(), history: nil, template: template)
+        let plan = BatchPlanner.planTemplate(url: jpgURL, sections: photoSections(), hasRemovableHistory: false, template: template)
         #expect(plan.changes.edits[FieldID(group: "XMP-dc", name: "Creator")] == "Brand Team")
         #expect(!plan.changes.deletions.contains(FieldID(group: "XMP-dc", name: "Creator")))
     }
@@ -125,7 +125,7 @@ struct BatchOperationsTests {
         let plan = BatchPlanner.planRemoval(
             url: jpgURL,
             sections: photoSections(),
-            history: nil,
+            hasRemovableHistory: false,
             mode: .specificFields(["Software", "Title"], removeHistory: false)
         )
         #expect(plan.changes.deletions == [FieldID(group: "IFD0", name: "Software"), FieldID(group: "XMP-dc", name: "Title")])
