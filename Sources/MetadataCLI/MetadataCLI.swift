@@ -248,18 +248,23 @@ struct MetadataCLI {
 
         OUTPUTS:
           --output and --cert require new files. Omitting --output edits the original.
-          A completed preset may intentionally retain information. Check verifiedClean before sharing.
+          A completed preset may intentionally retain information. Check verifiedClean before sharing;
+          remaining lists what is still in the file. Hidden sheets, rows, columns, names and slides are
+          reported, never removed.
 
         PRESETS:
           social   Strip GPS, camera/device serials, software, origin, embedded thumbnails & unique IDs
-          legal    Strip author/people, software, origin, edit history, unique IDs & PDF/Word revisions
+          legal    Strip author/people, software, origin, edit history, unique IDs, PDF/Word revisions,
+                   comments, speaker notes & edit records
           studio   Strip GPS, device serials, origin, previews & unique IDs (keep copyright & camera credits)
-          all      Strip every writable metadata field and recoverable document revision history (default)
+          all      Strip every writable metadata field, recoverable document revision history,
+                   comments, speaker notes & edit records (default)
 
         EXIT CODES:
           0  Success (clean or completed)
           1  Usage or runtime error
-          2  Privacy findings, hidden revisions, or fake redactions detected (with `audit --fail-on-findings`)
+          2  Privacy findings, comments, speaker notes, edit records, hidden content, hidden revisions, or
+             fake redactions detected (with `audit --fail-on-findings`)
 
         ENVIRONMENT:
           METADATA_EXIFTOOL  Optional path to an exiftool executable (auto-detected if omitted)
@@ -274,6 +279,7 @@ struct MetadataCLI {
     private static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
         return String(decoding: try encoder.encode(value), as: UTF8.self)
     }
 
@@ -322,11 +328,14 @@ struct MetadataCLI {
                 let sensitiveDetails: [String: Int]
                 let revisions: Int
                 let historyChanges: Int
+                let changes: [Change]
+                let hidden: [HiddenItem]
                 let fakeRedactions: [FakeRedactionFinding]
                 let authenticity: [AuthenticitySignal]
                 let hasC2PA: Bool
                 let aiGenerator: String?
                 let hasRisks: Bool
+                let fullyChecked: Bool
             }
             let payload = Payload(
                 file: url.lastPathComponent,
@@ -335,11 +344,14 @@ struct MetadataCLI {
                 sensitiveDetails: Dictionary(grouping: inspection.details, by: { $0.kind.rawValue }).mapValues(\.count),
                 revisions: revisions,
                 historyChanges: history?.recordedChangeCount ?? 0,
+                changes: history?.changes ?? [],
+                hidden: inspection.hidden,
                 fakeRedactions: fakeRedactions,
                 authenticity: auth.signals,
                 hasC2PA: auth.hasC2PA,
                 aiGenerator: auth.aiGenerator,
-                hasRisks: hasRisks
+                hasRisks: hasRisks,
+                fullyChecked: inspection.isFullyChecked
             )
             print(try encodeJSON(payload))
         } else {
@@ -349,9 +361,18 @@ struct MetadataCLI {
                 print("    - [\(f.kind.rawValue)] \(f.values.prefix(2).joined(separator: ", "))")
             }
             print("  Sensitive values: \(inspection.details.count)")
-            if let history, history.hasRecordedChanges {
-                print("  History: \(history.revisions) revision(s), \(history.recordedChangeCount) recorded change(s)")
+            if let history, history.earlierVersionsRecoverable || history.otherChangeCount > 0 {
+                print("  History: \(history.revisions) revision(s), \(history.otherChangeCount) recorded change(s)")
             }
+            if let notes = history?.notes, !notes.isEmpty {
+                print("  Comments, notes and edit records: \(notes.count)")
+                for note in notes { print("    - \(line(for: note))") }
+            }
+            if !inspection.hidden.isEmpty {
+                print("  Hidden content:")
+                for item in inspection.hidden { print("    - \(line(for: item))") }
+            }
+            if !inspection.isFullyChecked { print("  \(notCheckedMessage)") }
             if !fakeRedactions.isEmpty {
                 print("  FAKE REDACTIONS: \(fakeRedactions.count) region(s)")
                 for fr in fakeRedactions {
@@ -367,6 +388,29 @@ struct MetadataCLI {
         }
 
         return (failOnFindings && hasRisks) ? 2 : 0
+    }
+
+    private static let notCheckedMessage = "Not fully checked: this file can hold comments, notes or hidden content that can't be read."
+
+    private static func line(for note: Change) -> String {
+        let text = (note.after ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
+        let source = [note.place, note.author ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
+        return "[\(note.kind.rawValue)] " + printable([source, text.isEmpty ? "" : "“\(text)”"].filter { !$0.isEmpty }.joined(separator: ": "))
+    }
+
+    private static func line(for item: HiddenItem) -> String {
+        let place = switch item.kind {
+        case .hiddenSheet, .veryHiddenSheet, .hiddenSlide: "\(item.number)"
+        case .hiddenRow, .hiddenColumn: "\(item.count) in sheet \(item.number)"
+        case .hiddenName: ""
+        }
+        let name = item.name.isEmpty ? "" : "“\(printable(item.name))”"
+        return "[\(item.kind.rawValue)] " + [place, name].filter { !$0.isEmpty }.joined(separator: ": ")
+    }
+
+    /// Whoever wrote the file chose this text. Control characters in it could give commands to the terminal.
+    private static func printable(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { $0.properties.generalCategory != .control }))
     }
 
     private static func runClean(_ args: [String], exiftool: ExifTool) async throws {
@@ -480,7 +524,7 @@ struct MetadataCLI {
         let result = try await SanitizationCertificate.Inspection.read(destination, exiftool: exiftool)
         let removed = result.removedFieldCount(since: original)
         let scrubbed = beforeHistory?.hasRecordedChanges == true && result.history?.hasRecordedChanges != true
-        let verifiedClean = !result.hasRisks && remainingFields.isEmpty
+        let verifiedClean = result.remaining.isEmpty
         guard remainingFields.isEmpty, !plan.removesHistory || result.history?.hasRecordedChanges != true else {
             throw CLIError.usage("Read-back found metadata that could not be removed. Review the file before sharing.")
         }
@@ -502,8 +546,10 @@ struct MetadataCLI {
                 let removedFieldCount: Int
                 let historyScrubbed: Bool
                 let remainingReadOnlyFields: [String]
+                let remaining: [SanitizationCertificate.FindingSummary]
+                let hidden: [HiddenItem]
                 let certificatePath: String?
-                let verifiedClean: Bool?
+                let verifiedClean: Bool
             }
             print(try encodeJSON(CleanPayload(
                 source: source.path,
@@ -513,6 +559,8 @@ struct MetadataCLI {
                 removedFieldCount: removed,
                 historyScrubbed: scrubbed,
                 remainingReadOnlyFields: remainingFields.map { "\($0.group):\($0.name)" },
+                remaining: result.remaining,
+                hidden: result.hidden,
                 certificatePath: certURL?.path,
                 verifiedClean: verifiedClean
             )))
@@ -521,6 +569,15 @@ struct MetadataCLI {
                 print("Certificate written to \(writtenCertPath) (verifiedClean=\(verifiedClean))")
             }
             print("Cleaned \(destination.path) using preset '\(preset.rawValue)' (\(removed) fields, historyScrubbed=\(scrubbed), verifiedClean=\(verifiedClean)).")
+            if result.hasRisks {
+                print("  Still in the file:")
+                let listedBelow = Set(result.hidden.map(\.kind.rawValue)).union([SanitizationCertificate.FindingSummary.notChecked])
+                for item in result.remaining where !listedBelow.contains(item.category) {
+                    print("    - [\(item.category)] \(item.count)")
+                }
+                for item in result.hidden { print("    - \(line(for: item))") }
+            }
+            if !result.isFullyChecked { print("  \(notCheckedMessage)") }
         }
     }
 

@@ -39,4 +39,10 @@ enum Support {
     static func change(_ name: String, _ value: String, group: String = "Document") -> [FieldID: String] {
         [FieldID(group: group, name: name): value]
     }
+
+    /// A ZIP entry as stored: its header, name and compressed data.
+    static func rawRegion(_ bytes: [UInt8], _ e: ZipArchive.Entry) -> [UInt8] {
+        let n = bytes.u16(e.localOffset + 26), m = bytes.u16(e.localOffset + 28)
+        return bytes.slice(e.localOffset, 30 + n + m + e.compressedSize)
+    }
 }

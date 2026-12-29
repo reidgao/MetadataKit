@@ -129,6 +129,7 @@ import Testing
         ])
         #expect(try String(contentsOf: url, encoding: .utf8) == "new contents")
     }
+    #endif
 
     private static func name(of fd: Int32) -> String? {
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
@@ -136,7 +137,6 @@ import Testing
         let bytes = path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         return URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self)).lastPathComponent
     }
-    #endif
 
     @Test func aFailedJournalCommitDoesNotReportSuccessOrDiscardTheBackup() throws {
         let scratch = try Scratch()
@@ -160,6 +160,49 @@ import Testing
         let report = CommitJournal.recover(roots: [scratch.root], now: Date())
         #expect(report.restored == [scratch.url.standardizedFileURL])
         #expect(try Data(contentsOf: scratch.url) == scratch.bytes)
+    }
+
+    /// A process that another thread is just starting has a copy of every descriptor for a moment. If the copy kept the
+    /// lock, the next recovery would take the save for one that is still running and skip the file.
+    @Test func aProcessStartedWhileASaveEndsDoesNotKeepItsLock() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        let copy = try Self.copyLock(of: journal.directory)
+        defer { close(copy) }
+        journal.release()
+
+        let report = CommitJournal.recover(roots: [scratch.root], now: Date())
+
+        #expect(report.restored == [scratch.url.standardizedFileURL])
+        #expect(try Data(contentsOf: scratch.url) == scratch.bytes)
+    }
+
+    @Test func aProcessStartedWhileARecoveryEndsDoesNotKeepItsLock() throws {
+        let scratch = try Scratch()
+        defer { scratch.cleanUp() }
+        let journal = try scratch.begin()
+        try scratch.writePartially()
+        journal.release()
+        struct Killed: Error {}
+        var copy: Int32 = -1
+        defer { close(copy) }
+        let first = CommitJournal.recover(roots: [scratch.root], now: Date()) { _ in
+            copy = try Self.copyLock(of: journal.directory)
+            throw Killed()
+        }
+        #expect(first.restored.isEmpty && copy >= 0)
+
+        let second = CommitJournal.recover(roots: [scratch.root], now: Date())
+
+        #expect(second.restored == [scratch.url.standardizedFileURL])
+        #expect(try Data(contentsOf: scratch.url) == scratch.bytes)
+    }
+
+    private static func copyLock(of directory: URL) throws -> Int32 {
+        let lock = try #require((0..<getdtablesize()).first { name(of: $0) == directory.lastPathComponent })
+        return fcntl(lock, F_DUPFD_CLOEXEC, 0)
     }
 
     @Test func anInvalidDescriptorCannotBeMaskedByFlushingAnotherFile() throws {

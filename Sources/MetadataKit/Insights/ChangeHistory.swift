@@ -1,7 +1,7 @@
 import Foundation
 import PDFKit
 
-/// One change a file still records: a value that was replaced, text that was added or removed, a comment.
+/// One change a file still records: a value that was replaced, text that was added or removed, a comment or note.
 public struct Change: Identifiable, Hashable, Codable, Sendable {
     public enum Kind: String, CaseIterable, Codable, Sendable {
         /// A document property such as Title or Producer.
@@ -16,15 +16,26 @@ public struct Change: Identifiable, Hashable, Codable, Sendable {
         case pageCount
         /// Tracked changes in a Word document.
         case insertion, deletion, replacement
-        /// A Word comment; `place` is the text it is attached to.
+        /// A comment in Word, where `place` is the text it is attached to, or in Excel, where it is the sheet and cell.
         case comment
+        /// A comment on a slide, or a reply to one; `place` is the slide's number.
+        case slideComment
+        /// What a presenter wrote below a slide; `place` is the slide's number.
+        case speakerNotes
+        /// Someone the file names as a comment's author, without a comment of theirs.
+        case commentAuthor
+        /// Someone who edited a workbook or presentation, by the record it keeps of that; `date` is their last edit.
+        case editRecord
+
+        /// Something the file keeps beside its contents, rather than a change that can be shown.
+        public var isNote: Bool { [.comment, .slideComment, .speakerNotes, .commentAuthor, .editRecord].contains(self) }
     }
 
     public let id: Int
     public let kind: Kind
     /// For PDFs, the revision that made it: 2 is the first update.
     public let revision: Int?
-    /// Where: a property key, a page number, a form field name, or the text around a tracked change.
+    /// Where: a property key, a page, slide or cell, a form field name, or the text around a tracked change.
     public let place: String
     public let before: String?
     public let after: String?
@@ -33,7 +44,8 @@ public struct Change: Identifiable, Hashable, Codable, Sendable {
 
     /// What was said and filled in matters more than which app saved it: the order to show and read changes in.
     public var importance: Int {
-        [Kind.text, .formField, .replacement, .deletion, .insertion, .comment, .annotation, .pageCount, .property]
+        [Kind.text, .formField, .replacement, .deletion, .insertion, .speakerNotes, .comment, .slideComment, .annotation,
+         .commentAuthor, .editRecord, .pageCount, .property]
             .firstIndex(of: kind) ?? Int.max
     }
 }
@@ -47,14 +59,20 @@ public struct ChangeHistory: Equatable, Codable, Sendable {
     var totalChangeCount: Int? = nil
     public var recordedChangeCount: Int { totalChangeCount ?? changes.count }
     public var hasRecordedChanges: Bool { revisions > 1 || recordedChangeCount > 0 }
+    /// What the file keeps beside its contents: comments, speaker notes, names from earlier comments, and who edited it.
+    public var notes: [Change] { changes.filter(\.kind.isNote) }
+    /// The recorded changes that aren't notes, such as tracked insertions.
+    public var otherChangeCount: Int { max(0, recordedChangeCount - notes.count) }
     /// Earlier versions are still inside the file, so anyone can open them.
     public var earlierVersionsRecoverable: Bool { revisions > 1 }
 
-    /// The history of a PDF or Word file, or nil for other formats and files that cannot be read.
+    /// The history of a PDF or Word file, or the comments, notes and edit records in a workbook or presentation; nil for
+    /// other formats and files that cannot be read.
     public static func read(_ url: URL) -> ChangeHistory? {
         switch url.pathExtension.lowercased() {
         case "pdf": PDFHistory.inspect(url).history
         case "docx", "docm", "dotx", "dotm": WordHistory.read(url)
+        case let ext where OfficeReview.supports(pathExtension: ext): try? OfficeReview(contentsOf: url).history
         default: nil
         }
     }
@@ -149,6 +167,21 @@ enum PDFHistory {
                 return (0..<doc.pageCount).allSatisfy { !Task.isCancelled && doc.page(at: $0) != nil }
             }
         }
+    }
+
+    /// Whether the PDF as it opens now has a comment, or anything else someone wrote or signed on a page. Nil when it
+    /// can't be read.
+    static func hasComments(_ url: URL) -> Bool? {
+        guard let document = PDFDocument(url: url), !document.isLocked else { return nil }
+        for index in 0..<document.pageCount {
+            guard !Task.isCancelled, let page = document.page(at: index) else { return nil }
+            let isCommented = page.annotations.contains { annotation in
+                !["Link", "Widget", "Popup"].contains(annotation.type ?? "")
+                    && [annotation.contents, annotation.userName].contains { $0?.isEmpty == false }
+            }
+            if isCommented { return true }
+        }
+        return false
     }
 
     /// Where each genuine revision ends.

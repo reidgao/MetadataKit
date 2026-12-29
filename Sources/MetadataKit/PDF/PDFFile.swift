@@ -327,12 +327,11 @@ struct PDFFile {
             guard !isStream, !previous.isStream, let stream = trailer["XRefStm"]?.int, stream >= 0, stream < offset,
                   previous.entries.values.contains(.offset(stream, gen: 0)),
                   matchesTrailer(previous.trailer) else { return false }
-            // A hybrid stream may supply compressed objects marked free by the classic
-            // table, but it must never replace or delete an existing live object.
+            // A hybrid stream may locate what the classic table hides as free, both compressed
+            // objects and the object stream holding them, but it must never replace or delete
+            // an existing live object.
             return entries.allSatisfy { number, entry in
-                if previous.entries[number] == entry { return true }
-                if case .compressed = entry { return previous.entries[number] == .free }
-                return false
+                previous.entries[number] == entry || previous.entries[number] == .free
             }
         }
     }

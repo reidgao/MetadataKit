@@ -154,6 +154,106 @@ import Testing
         #expect(PDFHistory.revisionEnds(in: Data(pdf.bytes)) == [pdf.bytes.count - 1])
     }
 
+    @Test func wordExportThatHidesItsObjectStreamIsOneSave() throws {
+        let pdf = PDFAssembler.wordExport()
+        try expectStillAPDF(pdf.bytes)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(pdf.bytes).write(to: url)
+        #expect(PDFDocument(url: url)?.page(at: 0)?.annotations.map(\.contents) == ["Hidden note"])
+        let result = HistoryReconstructor.inspect(url)
+        #expect(result.history?.revisions == 1)
+        #expect(result.history?.changes.isEmpty == true)
+        #expect(result.versions.isEmpty)
+        #expect(!HistoryCleaner.hasRemovableHistory(url))
+    }
+
+    @Test func editAfterAWordExportKeepsTheExportRecoverable() throws {
+        var pdf = PDFAssembler.wordExport()
+        let export = Data(pdf.bytes.dropLast()) // Through the second %%EOF of the export.
+        pdf.object(4, "<</Title(Final)>>")
+        pdf.table(trailer: "/Size 8/Root 1 0 R/Info 4 0 R")
+        try expectStillAPDF(pdf.bytes)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(pdf.bytes).write(to: url)
+        let result = HistoryReconstructor.inspect(url)
+        #expect(result.history?.revisions == 2)
+        #expect(result.history?.changes.map(\.place) == ["Title"])
+        #expect(result.versions.map(\.title) == ["Draft", "Final"])
+        let first = try #require(result.versions.first)
+        #expect(try HistoryReconstructor.reconstruct(first, from: url) == export)
+    }
+
+    /// The stream may only add what the table hides. One that moves (type 1) or deletes (type 0)
+    /// an object the table still locates changes the document.
+    @Test(arguments: [UInt8(1), 0])
+    func hybridStreamThatChangesALiveObjectIsARevision(type: UInt8) throws {
+        var pdf = PDFAssembler()
+        pdf.object(1, PDFAssembler.catalog)
+        pdf.object(2, PDFAssembler.pages)
+        pdf.object(3, PDFAssembler.page)
+        let other = pdf.bytes.count
+        pdf.object(4, "<</Title(Final)>>")
+        pdf.object(4, "<</Title(Draft)>>") // The copy the table locates.
+        let stream = pdf.bytes.count
+        pdf.stream(5, dict: "/Type/XRef/Size 6/Index[4 1]/W[1 2 1]", data: [type, UInt8(other >> 8), UInt8(other & 0xFF), 0])
+        pdf.table(trailer: "/Size 6/Root 1 0 R/Info 4 0 R")
+        let firstEnd = pdf.bytes.count - 1
+        pdf.table(trailer: "/Size 6/Root 1 0 R/Info 4 0 R/XRefStm \(stream)")
+        try expectStillAPDF(pdf.bytes)
+        #expect(PDFHistory.revisionEnds(in: Data(pdf.bytes)) == [firstEnd, pdf.bytes.count - 1])
+    }
+
+    /// Unlike a note hidden in the export, this one is written later, into a number the table marks
+    /// free, by a save that copies the whole trailer.
+    @Test func noteAddedToAHybridPDFLaterIsARevision() throws {
+        var pdf = PDFAssembler()
+        pdf.object(1, PDFAssembler.catalog)
+        pdf.object(2, PDFAssembler.pages)
+        pdf.object(3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Annots[4 0 R]>>")
+        let trailer = "/Size 6/Root 1 0 R/XRefStm \(pdf.bytes.count)"
+        pdf.stream(5, dict: "/Type/XRef/Size 6/Index[4 1]/W[1 1 1]", data: [0, 0, 0])
+        pdf.table(trailer: trailer, free: [4])
+        let firstEnd = pdf.bytes.count - 1
+        pdf.object(4, "<</Type/Annot/Subtype/Text/Rect[9 9 29 29]/Contents(Added note)>>")
+        pdf.table(trailer: trailer)
+        try expectStillAPDF(pdf.bytes)
+        #expect(PDFHistory.revisionEnds(in: Data(pdf.bytes)) == [firstEnd, pdf.bytes.count - 1])
+    }
+
+    /// A linearized file: the table for the first page comes before the objects it locates and ends
+    /// in a marker of its own, "startxref 0 %%EOF"; the table for the other objects closes the file.
+    private func linearizedPDF() -> Data {
+        var file = "", length = 0, offsets = [0, 0, 0, 0, 0], lastTable = 0
+        func object(_ num: Int, _ body: String) {
+            offsets[num] = file.utf8.count
+            file += "\(num) 0 obj\n\(body)\nendobj\n"
+        }
+        func padded(_ number: Int) -> String { String(format: "%010d", number) }
+        for _ in 0..<2 { // Once to measure, once with the offsets filled in.
+            file = "%PDF-1.7\n"
+            object(2, "<</Linearized 1/L \(padded(length))/O 4/N 1/T \(padded(lastTable))>>")
+            let firstTable = file.utf8.count
+            file += "xref\n2 3\n" + offsets[2...].map { "\(padded($0)) 00000 n \n" }.joined()
+            file += "trailer\n<</Size 5/Root 3 0 R/Prev \(padded(lastTable))>>\nstartxref\n0\n%%EOF\n"
+            object(3, "<</Type/Catalog/Pages 1 0 R>>")
+            object(4, "<</Type/Page/Parent 1 0 R/MediaBox[0 0 200 200]>>")
+            object(1, "<</Type/Pages/Kids[4 0 R]/Count 1>>")
+            lastTable = file.utf8.count
+            file += "xref\n0 2\n0000000000 65535 f \n\(padded(offsets[1])) 00000 n \n"
+            file += "trailer\n<</Size 2>>\nstartxref\n\(firstTable)\n%%EOF\n"
+            length = file.utf8.count
+        }
+        return Data(file.utf8)
+    }
+
+    @Test func linearizedPDFSavedOnceHasSingleRevision() throws {
+        let data = linearizedPDF()
+        try expectStillAPDF([UInt8](data))
+        #expect(PDFHistory.revisionEnds(in: data) == [data.count - 1])
+    }
+
     @Test func ambiguousCrossReferencesCannotCertifyASingleRevision() throws {
         let original = try Data(contentsOf: Support.fixture("PDF.pdf"))
         let table = "xref\n0 0\ntrailer\n<</Size 10/Root 1 0 R/Prev 100/XRefStm 80>>"

@@ -142,10 +142,11 @@ struct GrowthEngineTests {
         let before = SanitizationCertificate.Audit(
             sha256: String(repeating: "a", count: 64), byteCount: 120_000,
             findings: [.init(category: "people", count: 2)], revisionCount: 3, recordedChangeCount: 2,
-            fakeRedactionCount: 1, fields: [FieldID(group: "PDF", name: "Author")])
+            fakeRedactionCount: 1, hiddenCount: 0, remaining: [.init(category: "people", count: 2), .init(category: "earlierVersion", count: 2)],
+            fields: [FieldID(group: "PDF", name: "Author")])
         let after = SanitizationCertificate.Audit(
             sha256: String(repeating: "b", count: 64), byteCount: 98_500, findings: [], revisionCount: 1,
-            recordedChangeCount: 0, fakeRedactionCount: 0, fields: [])
+            recordedChangeCount: 0, fakeRedactionCount: 0, hiddenCount: 0, remaining: [], fields: [])
         let cert = SanitizationCertificate(fileName: "Contract_Final.pdf", before: before, after: after)
         #expect(cert.removedFieldCount == 1)
         #expect(cert.historyScrubbed)

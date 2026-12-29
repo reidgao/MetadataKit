@@ -33,6 +33,18 @@ import Testing
         #expect(Self.contains(cleaned, "Latest Author"))
     }
 
+    /// Word hides objects from old readers in an object stream; they belong to the current version.
+    @Test func editedWordExportKeepsWhatItsObjectStreamHolds() throws {
+        var pdf = PDFAssembler.wordExport()
+        pdf.object(4, "<</Title(Final)>>")
+        pdf.table(trailer: "/Size 8/Root 1 0 R/Info 4 0 R")
+        let cleaned = try #require(try HistoryCleaner.clean(pdf.bytes, pathExtension: "pdf"))
+        #expect(PDFHistory.revisionEnds(in: Data(cleaned)).count == 1)
+        #expect(!Self.contains(cleaned, "Draft") && Self.contains(cleaned, "Final"))
+        let document = try #require(PDFDocument(data: Data(cleaned)))
+        #expect(document.page(at: 0)?.annotations.map(\.contents) == ["Hidden note"])
+    }
+
     @Test func signedAndEncryptedPDFsAreRefused() throws {
         let signed = try [UInt8](Data(contentsOf: Support.fixture("Signed.pdf")))
         #expect(throws: MetadataError.signedPDF) { try HistoryCleaner.clean(signed, pathExtension: "pdf") }

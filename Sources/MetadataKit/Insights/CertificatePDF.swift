@@ -102,8 +102,13 @@ private struct CertificatePage {
         } else {
             text("!", 77, 229, 10, 14, bold, tone)
         }
-        text(local(passed ? "No findings in the checks below" : "Review the remaining findings"), 107, 221, 417, 15, bold, tone)
-        text(local("Fields removed") + "   " + report.removedFieldCount.formatted(), 107, 241, 419, 10, "Helvetica", tone)
+        let unchecked = report.remaining.filter { $0.category == SanitizationCertificate.FindingSummary.notChecked }
+        let verdict = passed ? "No findings in the checks below"
+            : report.remaining == unchecked ? "This file could not be fully checked" : "Review the remaining findings"
+        text(local(verdict), 107, 221, 417, 15, bold, tone)
+        let fields = local("Fields removed") + "   " + report.removedFieldCount.formatted()
+        let gap = unchecked.isEmpty ? "" : "   ·   " + local("Comments, notes and hidden content were not fully checked")
+        text(fields + gap, 107, 241, 419, 10, "Helvetica", tone)
 
         text(local("Read-back results"), 47, 302, 265, 15, bold)
         text(local("Before"), 318, 302, 105, 10, bold, secondary, right: true)
@@ -112,20 +117,23 @@ private struct CertificatePage {
         func count(_ values: [SanitizationCertificate.FindingSummary], details: Bool) -> Int {
             values.filter { $0.category.hasPrefix("detail.") == details }.reduce(0) { $0 + $1.count }
         }
-        let rows = [
+        /// Nil instead of a zero that nobody can vouch for.
+        func looked(_ count: Int) -> Int? { unchecked.isEmpty || count > 0 ? count : nil }
+        let rows: [(label: String, before: Int?, after: Int?)] = [
             ("Metadata matches", count(report.beforeFindings, details: false), count(report.afterFindings, details: false)),
             ("Sensitive values", count(report.beforeFindings, details: true), count(report.afterFindings, details: true)),
-            ("Earlier document versions", max(0, report.beforeRevisionCount - 1), max(0, report.afterRevisionCount - 1)),
-            ("Recorded changes", report.beforeChangeCount, report.afterChangeCount),
+            ("Earlier document versions", looked(max(0, report.beforeRevisionCount - 1)), looked(max(0, report.afterRevisionCount - 1))),
+            ("Changes, comments and notes", looked(report.beforeChangeCount), looked(report.afterChangeCount)),
+            ("Hidden content", looked(report.beforeHiddenCount), looked(report.afterHiddenCount)),
             ("Possible incomplete redactions", report.beforeFakeRedactionCount, report.afterFakeRedactionCount),
             ("File size in bytes", report.beforeByteCount, report.afterByteCount)
         ]
         for (index, row) in rows.enumerated() {
-            let baseline = CGFloat(341 + index * 34)
-            text(local(row.0), 47, baseline, 265, 11)
-            text(row.1.formatted(), 306, baseline, 117, 10.5, mono, secondary, right: true)
-            text(row.2.formatted(), 433, baseline, 115, 10.5, "Menlo-Bold",
-                 index == rows.count - 1 ? ink : row.2 == 0 ? teal : tone, right: true)
+            let baseline = CGFloat(339 + index * 30)
+            let color = index == rows.count - 1 ? ink : row.after.map { $0 == 0 ? teal : tone } ?? secondary
+            text(local(row.label), 47, baseline, 265, 11)
+            text(row.before?.formatted() ?? "—", 306, baseline, 117, 10.5, mono, secondary, right: true)
+            text(row.after?.formatted() ?? "—", 433, baseline, 115, 10.5, "Menlo-Bold", color, right: true)
             fill(47, baseline + 10, 501, 0.65, rule)
         }
 

@@ -360,7 +360,7 @@ public enum HistoryReconstructor {
     public static func inspect(_ url: URL) -> (history: ChangeHistory?, versions: [HistoricalVersion]) {
         if url.pathExtension.lowercased() == "pdf" { return PDFHistory.inspect(url) }
         guard let history = ChangeHistory.read(url) else { return (nil, []) }
-        return (history, history.hasRecordedChanges ? wordVersions(in: url) : [])
+        return (history, history.hasRecordedChanges ? versions(in: url) : [])
     }
 
     // MARK: - Word Versions
@@ -490,20 +490,17 @@ enum WordReconstructor {
         "w:rPrChange", "w:pPrChange", "w:sectPrChange", "w:tblPrChange", "w:tblPrExChange",
         "w:trPrChange", "w:tcPrChange", "w:tblGridChange", "w:numberingChange",
     ]
-    private static let commentParts = [
-        "word/comments.xml", "word/commentsExtended.xml", "word/commentsIds.xml",
-        "word/commentsExtensible.xml", "word/people.xml",
-    ]
 
     static func reconstruct(_ bytes: [UInt8], cutoff: Date?, acceptAll: Bool) throws -> [UInt8] {
         if acceptAll {
             return try WordCleaner.clean(bytes)
         }
         let zip = try ZipArchive(bytes: bytes)
+        let file = try WordCleaner.inspect(zip)
         var replacements: [String: [UInt8]] = [:]
 
         for entry in zip.entries where entry.name.hasPrefix("word/") && entry.name.hasSuffix(".xml")
-            && !commentParts.contains(entry.name) {
+            && !file.deleted.contains(entry.name) {
             guard let data = try zip.read(entry.name), let text = String(bytes: data, encoding: .utf8) else { continue }
             if entry.name == "word/settings.xml", text.contains("trackRevisions") {
                 let updated = try disableTrackRevisions(Data(data))
@@ -516,18 +513,7 @@ enum WordReconstructor {
             if rebuilt != data { replacements[entry.name] = rebuilt }
         }
 
-        let gone = Set(commentParts.filter { zip.entry(named: $0) != nil })
-        if !gone.isEmpty {
-            if let rels = try zip.read("word/_rels/document.xml.rels") {
-                replacements["word/_rels/document.xml.rels"] = try removeRelationships(to: gone, in: Data(rels))
-            }
-            if let types = try zip.read("[Content_Types].xml") {
-                replacements["[Content_Types].xml"] = try removeOverrides(for: gone, in: Data(types))
-            }
-        }
-
-        guard !replacements.isEmpty || !gone.isEmpty else { return bytes }
-        return try zip.patched(replacements, removing: gone)
+        return try WordCleaner.rewrite(zip, file, with: replacements)
     }
 
     private static func rebuildPart(_ data: Data, cutoff: Date?) throws -> [UInt8] {
@@ -615,26 +601,6 @@ enum WordReconstructor {
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
         if let root = document.rootElement() {
             for el in root.elements(forName: "w:trackRevisions") { el.detach() }
-        }
-        return [UInt8](document.xmlData(options: [.nodePreserveAll]))
-    }
-
-    private static func removeRelationships(to parts: Set<String>, in data: Data) throws -> [UInt8] {
-        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
-        for element in document.rootElement()?.elements(forName: "Relationship") ?? [] {
-            if let target = element.attribute(forName: "Target")?.stringValue, parts.contains("word/" + target) {
-                element.detach()
-            }
-        }
-        return [UInt8](document.xmlData(options: [.nodePreserveAll]))
-    }
-
-    private static func removeOverrides(for parts: Set<String>, in data: Data) throws -> [UInt8] {
-        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
-        for element in document.rootElement()?.elements(forName: "Override") ?? [] {
-            if let name = element.attribute(forName: "PartName")?.stringValue, parts.contains(String(name.dropFirst())) {
-                element.detach()
-            }
         }
         return [UInt8](document.xmlData(options: [.nodePreserveAll]))
     }

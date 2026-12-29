@@ -165,7 +165,7 @@ public final class CommitJournal {
             return CommitJournal(directory: directory, backupURL: backup, entry: entry, lock: lock)
         } catch {
             _ = remove(directory)
-            close(lock)
+            unlockDirectory(lock)
             throw error
         }
     }
@@ -195,7 +195,7 @@ public final class CommitJournal {
     /// Leaves the journal as it is on disk, for recovery on the next launch.
     func release() {
         guard lock >= 0 else { return }
-        close(lock)
+        Self.unlockDirectory(lock)
         lock = -1
     }
 
@@ -267,7 +267,7 @@ public final class CommitJournal {
                 let dir = root.appendingPathComponent(name)
                 // A save still running in another process holds the lock; a crashed one released it.
                 guard let lock = lockDirectory(dir, wait: false) else { continue }
-                defer { close(lock) }
+                defer { unlockDirectory(lock) }
                 switch handle(dir, lock: lock, now: now, retention: retention, beforeRestoring: beforeRestoring) {
                 case .restored(let url): report.restored.append(url)
                 case .swept: report.swept += remove(dir) ? 1 : 0
@@ -481,6 +481,13 @@ public final class CommitJournal {
             return nil
         }
         return fd
+    }
+
+    /// Closing alone is not enough. A process that another thread is just starting has a copy of the descriptor for a
+    /// moment, and the lock lasts until the last copy is closed.
+    private static func unlockDirectory(_ lock: Int32) {
+        flock(lock, LOCK_UN)
+        close(lock)
     }
 
     private static func remove(_ dir: URL) -> Bool {

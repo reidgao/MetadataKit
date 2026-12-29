@@ -28,7 +28,8 @@ import Testing
 
     /// Launches queue up behind each other on some Macs. What the first rows need must be at the front.
     @Test func theFirstResultDoesNotWaitForProcessesThatServeLaterOnes() async throws {
-        let copy = try InstrumentedExifTool()
+        // Let the first worker finish its warm-up while the checker is still starting.
+        let copy = try InstrumentedExifTool(slowChecker: 1)
         defer { copy.remove() }
         let exiftool = ExifTool(script: copy.script, maxProcesses: 6)
         let files = try (0..<12).map { _ in try Support.copy("ExifTool.jpg") }
@@ -138,13 +139,14 @@ private struct InstrumentedExifTool {
     /// "worker" or "checker" for every process so far, in the order they came up.
     var launches: [String] { ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: " ").map(String.init) }
 
-    init(slowWorkersAfterFirst seconds: Int = 0) throws {
+    init(slowWorkersAfterFirst seconds: Int = 0, slowChecker: Int = 0) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ExifToolPool-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: Support.exiftoolScript.deletingLastPathComponent(), to: folder.appendingPathComponent("exiftool"))
         let module = folder.appendingPathComponent("exiftool/lib/Image/ExifTool.pm")
         let hook = """
             BEGIN {
+                sleep \(slowChecker) if $0 eq '-e';
                 my $first = $0 ne '-e' && mkdir q{\(folder.path)/first-worker};
                 if (open(my $log, '>>', q{\(log.path)})) { syswrite($log, $0 eq '-e' ? 'checker ' : 'worker ') }
                 sleep \(seconds) if $0 ne '-e' && !$first;

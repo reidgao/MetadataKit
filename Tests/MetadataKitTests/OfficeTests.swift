@@ -36,7 +36,7 @@ import Testing
         #expect(a.entries.map(\.name) == b.entries.map(\.name))
         for e in a.entries where !e.name.hasPrefix("docProps/") {
             let f = b.entry(named: e.name)!
-            #expect(rawRegion(before, e) == rawRegion(after, f), "\(e.name) changed")
+            #expect(Support.rawRegion(before, e) == Support.rawRegion(after, f), "\(e.name) changed")
             #expect(e.record.dropLast(0).prefix(42) == f.record.prefix(42))
         }
 
@@ -158,11 +158,6 @@ import Testing
         let s = try await MetadataFile.load(url, exiftool: Support.exiftool)
         #expect(Support.value(s, "Title") == "Hi")
         #expect(Support.value(s, "Company") == "Co")
-    }
-
-    private func rawRegion(_ bytes: [UInt8], _ e: ZipArchive.Entry) -> [UInt8] {
-        let n = bytes.u16(e.localOffset + 26), m = bytes.u16(e.localOffset + 28)
-        return bytes.slice(e.localOffset, 30 + n + m + e.compressedSize)
     }
 }
 
