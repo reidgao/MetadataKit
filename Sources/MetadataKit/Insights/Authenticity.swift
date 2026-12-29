@@ -144,8 +144,9 @@ public enum AuthenticityAnalyzer {
             }
         }
 
-        // 3. Recoverable revisions / tracked changes
-        if let history, history.hasRecordedChanges {
+        // 3. Recoverable revisions / tracked changes. A workbook or presentation has none; the comments, notes and edit
+        // records it can have are listed on their own.
+        if let history, history.hasRecordedChanges, !OfficeReview.supports(url) {
             let desc = history.revisions > 1
                 ? String(localized: "\(history.revisions.formatted()) embedded revisions and \(history.recordedChangeCount.formatted()) recorded change(s) remain recoverable.", bundle: bundle)
                 : String(localized: "\(history.recordedChangeCount.formatted()) tracked change(s) or comment(s) remain inside the document.", bundle: bundle)

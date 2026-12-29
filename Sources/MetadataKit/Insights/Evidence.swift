@@ -29,7 +29,8 @@ public struct Evidence: Sendable {
 
     private static func field(_ change: Change) -> Field {
         let quoted = { (text: String?) in text.map { "“\($0)”" } ?? "nothing" }
-        var parts = [change.before == nil ? "added \(quoted(change.after))"
+        var parts = [change.kind == .editRecord ? "last recorded edit"
+                     : change.before == nil ? "added \(quoted(change.after))"
                      : change.after == nil ? "removed \(quoted(change.before))"
                      : "\(quoted(change.before)) changed to \(quoted(change.after))"]
         if let author = change.author { parts.append("by \(author)") }
@@ -41,7 +42,11 @@ public struct Evidence: Sendable {
         case .annotation: "Comment on page \(change.place)"
         case .pageCount: "Number of pages"
         case .insertion, .deletion, .replacement: "Tracked change in “\(change.place)”"
-        case .comment: "Comment on “\(change.place)”"
+        case .comment: change.place.isEmpty ? "Comment" : "Comment on “\(change.place)”"
+        case .slideComment: change.place.isEmpty ? "Comment on a slide" : "Comment on slide \(change.place)"
+        case .speakerNotes: change.place.isEmpty ? "Speaker notes" : "Speaker notes for slide \(change.place)"
+        case .commentAuthor: "Name kept in the list of comment authors"
+        case .editRecord: "Edit record"
         }
         let revision = change.revision.map { "Revision \($0): " } ?? ""
         return fact(changeGroup, "\(change.kind.rawValue)\(change.id)", revision + parts.joined(separator: " "), label: label)

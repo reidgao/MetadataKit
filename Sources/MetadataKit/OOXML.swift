@@ -533,6 +533,40 @@ private final class XMLText {
         return nil
     }
 
+    /// An element as it is written.
+    private struct Element {
+        let range: NSRange
+        /// Its name, with the prefix if there is one.
+        let tag: String
+        let prefix: String
+        let attrs: String
+        let body: String
+    }
+
+    /// The elements called `local` in the root, whatever their prefix.
+    private func elements(_ local: String) throws -> [Element] {
+        let start = NSMaxRange(try rootTag().range)
+        let q = NSRegularExpression.escapedPattern(for: local)
+        let re = try regex("<((?:([\\w.-]+):)?\(q))(?=[\\s/>])((?:\\s[^>]*?)?)(?:/>|>(.*?)</\\1\\s*>)")
+        return re.matches(in: text as String, range: NSRange(location: start, length: text.length - start)).map { m in
+            func group(_ k: Int) -> String { m.range(at: k).location == NSNotFound ? "" : text.substring(with: m.range(at: k)) }
+            return Element(range: m.range, tag: group(1), prefix: group(2), attrs: group(3), body: group(4))
+        }
+    }
+
+    /// The namespace an element is in. Office declares namespaces on the root, but lxml, and so openpyxl, declares them
+    /// on the elements that use them.
+    private func namespace(of element: Element) throws -> String {
+        let name = element.prefix.isEmpty ? "xmlns" : "xmlns:\(NSRegularExpression.escapedPattern(for: element.prefix))"
+        let re = try regex("\\s\(name)\\s*=\\s*[\"']([^\"']*)[\"']")
+        for tag in [element.attrs, text.substring(with: try rootTag().range)] {
+            if let m = re.firstMatch(in: tag, range: NSRange(location: 0, length: (tag as NSString).length)) {
+                return canonical((tag as NSString).substring(with: m.range(at: 1)))
+            }
+        }
+        return ""
+    }
+
     private func declare(prefix: String, ns: String) throws -> String {
         let root = try rootTag()
         if let found = self.prefix(for: ns, in: text.substring(with: root.range)) { return found }
@@ -560,64 +594,38 @@ private final class XMLText {
     func append(toRoot xml: String) throws { try insertBeforeRootEnd(xml) }
 
     func set(ns: String, prefix hint: String, local: String, value: String?, xsiDateType: Bool) throws {
-        let root = try rootTag()
-        let prefix: String
-        if let found = self.prefix(for: ns, in: text.substring(with: root.range)) {
-            prefix = found
-        } else if value == nil {
+        if let e = try elements(local).first(where: { try namespace(of: $0) == ns }) {
+            text.replaceCharacters(in: e.range, with: value.map { "<\(e.tag)\(e.attrs)>\(escape($0))</\(e.tag)>" } ?? "")
             return
-        } else {
-            prefix = try declare(prefix: hint, ns: ns)
         }
+        guard let value else { return }
+        let prefix = try declare(prefix: hint, ns: ns)
         var attributes = ""
-        if value != nil, xsiDateType {
+        if xsiDateType {
             let xsi = try declare(prefix: "xsi", ns: nsXSI)
             attributes = " \(xsi):type=\"\(prefix):W3CDTF\""
         }
         let qname = prefix.isEmpty ? local : "\(prefix):\(local)"
-        let q = NSRegularExpression.escapedPattern(for: qname)
-        let re = try regex("<\(q)(?=[\\s/>])((?:\\s[^>]*?)?)(/>|>(.*?)</\(q)\\s*>)")
-
-        if let m = re.firstMatch(in: text as String, range: whole) {
-            if let value {
-                var attrs = text.substring(with: m.range(at: 1))
-                if attrs.hasSuffix("/") { attrs.removeLast() }
-                text.replaceCharacters(in: m.range, with: "<\(qname)\(attrs)>\(escape(value))</\(qname)>")
-            } else {
-                text.deleteCharacters(in: m.range)
-            }
-        } else if let value {
-            try insertBeforeRootEnd("<\(qname)\(attributes)>\(escape(value))</\(qname)>")
-        }
+        try insertBeforeRootEnd("<\(qname)\(attributes)>\(escape(value))</\(qname)>")
     }
 
     // MARK: Custom properties
 
-    private func propertyElements() throws -> (prefix: String, matches: [(range: NSRange, name: String, attrs: String, body: String)]) {
-        let root = try rootTag()
-        let prefix = self.prefix(for: nsCustom, in: text.substring(with: root.range)) ?? ""
-        let q = NSRegularExpression.escapedPattern(for: prefix.isEmpty ? "property" : "\(prefix):property")
-        let re = try regex("<\(q)(?=[\\s>])((?:\\s[^>]*?)?)>(.*?)</\(q)\\s*>")
+    private func propertyElements() throws -> [(name: String, element: Element)] {
         let nameRe = try regex("\\sname\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
-        var out: [(NSRange, String, String, String)] = []
-        for m in re.matches(in: text as String, range: whole) {
-            let attrs = text.substring(with: m.range(at: 1))
-            let ns = attrs as NSString
-            var name = ""
-            if let n = nameRe.firstMatch(in: attrs, range: NSRange(location: 0, length: ns.length)) {
-                let r = n.range(at: 1).location != NSNotFound ? n.range(at: 1) : n.range(at: 2)
-                name = unescape(ns.substring(with: r))
-            }
-            out.append((m.range, name, attrs, text.substring(with: m.range(at: 2))))
+        return try elements("property").map { e in
+            let attrs = e.attrs as NSString
+            guard let n = nameRe.firstMatch(in: e.attrs, range: NSRange(location: 0, length: attrs.length)) else { return ("", e) }
+            let r = n.range(at: 1).location != NSNotFound ? n.range(at: 1) : n.range(at: 2)
+            return (unescape(attrs.substring(with: r)), e)
         }
-        return (prefix, out)
     }
 
     func setCustom(name: String, value: String) throws {
-        let (prefix, props) = try propertyElements()
+        let props = try propertyElements()
         let vtRe = try regex("^(\\s*<(?:[\\w.-]+:)?(\\w+)[^>]*>)(.*?)(</(?:[\\w.-]+:)?\\2\\s*>\\s*)$")
 
-        if let p = props.first(where: { $0.name == name }) {
+        if let p = props.first(where: { $0.name == name })?.element {
             let nsBody = p.body as NSString
             guard let m = vtRe.firstMatch(in: p.body, range: NSRange(location: 0, length: nsBody.length)) else {
                 throw MetadataError.notEditable(field: name)
@@ -626,26 +634,26 @@ private final class XMLText {
             let old = nsBody.substring(with: m.range(at: 3))
             let new = try customText(value, type: type, old: old, name: name)
             let body = nsBody.replacingCharacters(in: m.range(at: 3), with: new)
-            let qn = prefix.isEmpty ? "property" : "\(prefix):property"
-            text.replaceCharacters(in: p.range, with: "<\(qn)\(p.attrs)>\(body)</\(qn)>")
+            text.replaceCharacters(in: p.range, with: "<\(p.tag)\(p.attrs)>\(body)</\(p.tag)>")
             return
         }
 
         let vt = try declare(prefix: "vt", ns: nsVT)
         let vtq = vt.isEmpty ? "" : "\(vt):"
-        let pid = (try propertyElements().matches.compactMap { m -> Int? in
-            guard let r = try? NSRegularExpression(pattern: "\\spid\\s*=\\s*[\"'](\\d+)[\"']").firstMatch(in: m.attrs, range: NSRange(location: 0, length: (m.attrs as NSString).length)) else { return nil }
-            return Int((m.attrs as NSString).substring(with: r.range(at: 1)))
+        let pid = (props.compactMap { p -> Int? in
+            let attrs = p.element.attrs as NSString
+            guard let r = try? NSRegularExpression(pattern: "\\spid\\s*=\\s*[\"'](\\d+)[\"']").firstMatch(in: p.element.attrs, range: NSRange(location: 0, length: attrs.length)) else { return nil }
+            return Int(attrs.substring(with: r.range(at: 1)))
         }.max() ?? 1) + 1
         let attrName = escape(name).replacingOccurrences(of: "\"", with: "&quot;")
+        let prefix = self.prefix(for: nsCustom, in: text.substring(with: try rootTag().range)) ?? ""
         let qn = prefix.isEmpty ? "property" : "\(prefix):property"
         try insertBeforeRootEnd(
             "<\(qn) fmtid=\"\(userFmtid)\" pid=\"\(pid)\" name=\"\(attrName)\"><\(vtq)lpwstr>\(escape(value))</\(vtq)lpwstr></\(qn)>")
     }
 
     func removeCustom(name: String) throws {
-        let (_, props) = try propertyElements()
-        if let p = props.first(where: { $0.name == name }) { text.deleteCharacters(in: p.range) }
+        if let p = try propertyElements().first(where: { $0.name == name }) { text.deleteCharacters(in: p.element.range) }
     }
 
     private func customText(_ value: String, type: String, old: String, name: String) throws -> String {

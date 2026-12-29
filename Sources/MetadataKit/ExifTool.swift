@@ -496,12 +496,14 @@ public actor ExifTool {
     /// Starts processes for the commands that wait. macOS may inspect new processes one after the other, so one
     /// worker and the checker, which bring the first result, go ahead. The rest follow a few at a time.
     private func startNeeded() {
-        let limit = checkerIsStarting || processCount == starting ? 1 : Self.startsAtOnce
+        // The first worker may already be serving commands. Don't start a second one ahead of the checker.
+        guard processCount == 0 || !checkerIsStarting else { return }
+        let limit = processCount == starting ? 1 : Self.startsAtOnce
         while starting < min(limit, waiting.count), processCount < maxProcesses { startProcess() }
     }
 
     private func startProcess() {
-        if processCount == 0 { startChecker() }
+        if processCount == 0 && !checkerIsStarting { startChecker() }
         processCount += 1
         starting += 1
         let process = ExifToolProcess(arguments: ExifToolProcess.workerArguments(script: script))

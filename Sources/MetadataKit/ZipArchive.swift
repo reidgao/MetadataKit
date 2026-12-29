@@ -13,6 +13,12 @@ struct ZipArchive {
         var uncompressedSize: Int { record.u32(24) }
     }
 
+    /// All XML in a file together, and one entry of it, when unpacked.
+    static let maxXMLSize = 256 << 20
+    static let maxEntrySize = 64 << 20
+    /// Packing makes data that can't be packed a little larger.
+    private static let maxPackingLoss = 1 << 20
+
     let bytes: [UInt8]
     private(set) var entries: [Entry] = []
     private let cdOffset: Int
@@ -50,7 +56,7 @@ struct ZipArchive {
             }
             if name.hasSuffix(".xml") || name.hasSuffix(".rels") {
                 xmlSize += entry.uncompressedSize
-                guard xmlSize <= 256 << 20 else { throw MetadataError.tooLarge(detail: "Total XML size") }
+                guard xmlSize <= Self.maxXMLSize else { throw MetadataError.tooLarge(detail: "Total XML size") }
             }
             entries.append(entry)
             p += record.count
@@ -59,7 +65,7 @@ struct ZipArchive {
 
     func entry(named name: String) -> Entry? { entries.first { $0.name == name } }
 
-    func read(_ name: String) throws -> [UInt8]? {
+    func read(_ name: String, limit: Int = maxEntrySize) throws -> [UInt8]? {
         guard let e = entry(named: name) else { return nil }
         let h = e.localOffset
         guard bytes.u32(h) == 0x0403_4b50 else { throw MetadataError.malformed(detail: "Corrupt ZIP entry") }
@@ -68,7 +74,7 @@ struct ZipArchive {
               String(decoding: bytes.slice(h + 30, bytes.u16(h + 26)), as: UTF8.self) == name else {
             throw MetadataError.malformed(detail: "Inconsistent ZIP entry")
         }
-        guard e.uncompressedSize <= 64 << 20, e.compressedSize <= 65 << 20 else {
+        guard e.uncompressedSize <= limit, e.compressedSize <= limit + Self.maxPackingLoss else {
             throw MetadataError.tooLarge(detail: "ZIP entry")
         }
         let raw = bytes.slice(start, e.compressedSize)

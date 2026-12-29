@@ -5,6 +5,13 @@ import Foundation
 /// belong in a report that can travel with the cleaned document.
 public struct SanitizationCertificate: Codable, Equatable, Sendable {
     public struct FindingSummary: Codable, Equatable, Sendable {
+        /// Changes recorded in the file that aren't comments, notes or records of who edited it.
+        static let recordedChange = "recordedChange"
+        static let earlierVersion = "earlierVersion"
+        static let fakeRedaction = "fakeRedaction"
+        /// Comments, notes and hidden content, in a format where nothing here can look for them.
+        public static let notChecked = "notChecked"
+
         public let category: String
         public let count: Int
     }
@@ -24,8 +31,13 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
     public let afterChangeCount: Int
     public let beforeFakeRedactionCount: Int
     public let afterFakeRedactionCount: Int
+    public let beforeHiddenCount: Int
+    public let afterHiddenCount: Int
     public let removedFieldCount: Int
     public let historyScrubbed: Bool
+    /// What is still in the file, by kind, and what couldn't be checked.
+    public let remaining: [FindingSummary]
+    /// Nothing was found, and nothing went unchecked.
     public let verifiedClean: Bool
 
     /// Raw evidence is kept only for the duration of inspection, never encoded.
@@ -37,25 +49,52 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
         /// False when there is none, and when the file is signed or encrypted.
         public let hasRemovableHistory: Bool
         public let fakeRedactions: [FakeRedactionFinding]
+        public let hidden: [HiddenItem]
+        /// False when the format can hold comments, notes or hidden content that nothing here reads.
+        public let isFullyChecked: Bool
         fileprivate let stamp: FileFingerprint
 
-        public var hasRisks: Bool {
-            !findings.isEmpty || !details.isEmpty || history?.hasRecordedChanges == true || !fakeRedactions.isEmpty
+        /// Whether anything was found. What couldn't be checked isn't a finding, but isn't clean either.
+        public var hasRisks: Bool { remaining.contains { $0.category != FindingSummary.notChecked } }
+
+        /// What is still in the file, by kind, and what couldn't be checked.
+        public var remaining: [FindingSummary] {
+            let notes = history?.notes ?? []
+            let versions = max(0, (history?.revisions ?? 0) - 1)
+            return (metadataFindings + Change.Kind.allCases.map { kind in
+                FindingSummary(category: kind.rawValue, count: notes.count { $0.kind == kind })
+            } + [
+                // The changes between a PDF's versions go with the versions.
+                FindingSummary(category: FindingSummary.recordedChange, count: versions > 0 ? 0 : history?.otherChangeCount ?? 0),
+                FindingSummary(category: FindingSummary.earlierVersion, count: versions),
+                FindingSummary(category: FindingSummary.fakeRedaction, count: fakeRedactions.count),
+            ] + HiddenItem.Kind.allCases.map { kind in
+                FindingSummary(category: kind.rawValue, count: hidden.filter { $0.kind == kind }.reduce(0) { $0 + $1.count })
+            } + [FindingSummary(category: FindingSummary.notChecked, count: isFullyChecked ? 0 : 1)]).filter { $0.count > 0 }
+        }
+
+        private var metadataFindings: [FindingSummary] {
+            findings.map { FindingSummary(category: $0.kind.rawValue, count: $0.fields.count) }
+                + Detail.Kind.allCases.map { kind in
+                    FindingSummary(category: "detail." + kind.rawValue, count: details.count { $0.kind == kind })
+                }.filter { $0.count > 0 }
         }
 
         public static func read(_ url: URL, exiftool: ExifTool) async throws -> Self {
             guard let stamp = FileFingerprint(url, followingSymlinks: true) else { throw CocoaError(.fileReadUnknown) }
             let sections = try await MetadataFile.load(url, exiftool: exiftool, strict: true)
-            let ext = url.pathExtension.lowercased()
-            let history = ChangeHistory.read(url)
-            if ["pdf", "docx", "docm", "dotx", "dotm"].contains(ext), history == nil {
+            let office = OfficeReview.supports(url) ? try OfficeReview(contentsOf: url) : nil
+            let history = office?.history ?? ChangeHistory.read(url)
+            let hidden = try office?.hidden() ?? []
+            if HistoryCleaner.supports(url), history == nil {
                 throw MetadataError.unreadable(detail: "Could not inspect document history")
             }
-            let redactions = ext == "pdf" ? try FakeRedactionDetector.inspect(in: url) : []
+            let redactions = url.pathExtension.lowercased() == "pdf" ? try FakeRedactionDetector.inspect(in: url) : []
             let result = Self(sections: sections, findings: Findings.analyze(sections),
                               details: Details.find(in: sections), history: history,
                               hasRemovableHistory: history?.hasRecordedChanges == true && HistoryCleaner.obstacle(url) == nil,
-                              fakeRedactions: redactions, stamp: stamp)
+                              fakeRedactions: redactions, hidden: hidden,
+                              isFullyChecked: HistoryCleaner.canCheck(url), stamp: stamp)
             try result.checkUnchanged(url)
             return result
         }
@@ -79,14 +118,10 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
         public func audit(of url: URL) throws -> Audit {
             let digest = try sha256Hex(of: url)
             try checkUnchanged(url)
-            var counts = findings.map { FindingSummary(category: $0.kind.rawValue, count: $0.fields.count) }
-            for kind in Detail.Kind.allCases {
-                let count = details.lazy.filter { $0.kind == kind }.count
-                if count > 0 { counts.append(FindingSummary(category: "detail." + kind.rawValue, count: count)) }
-            }
-            return Audit(sha256: digest.hash, byteCount: digest.size, findings: counts,
+            return Audit(sha256: digest.hash, byteCount: digest.size, findings: metadataFindings,
                          revisionCount: history?.revisions ?? 0, recordedChangeCount: history?.recordedChangeCount ?? 0,
-                         fakeRedactionCount: fakeRedactions.count, fields: populatedFields)
+                         fakeRedactionCount: fakeRedactions.count, hiddenCount: hidden.reduce(0) { $0 + $1.count }, remaining: remaining,
+                         fields: populatedFields)
         }
     }
 
@@ -97,10 +132,12 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
         public let revisionCount: Int
         public let recordedChangeCount: Int
         public let fakeRedactionCount: Int
+        public let hiddenCount: Int
+        /// What is still in the file, by kind, and what couldn't be checked.
+        public let remaining: [FindingSummary]
         let fields: Set<FieldID>
 
         var hasHistory: Bool { revisionCount > 1 || recordedChangeCount > 0 }
-        public var hasRisks: Bool { !findings.isEmpty || hasHistory || fakeRedactionCount > 0 }
 
         public static func read(_ url: URL, exiftool: ExifTool) async throws -> Audit {
             try await Inspection.read(url, exiftool: exiftool).audit(of: url)
@@ -123,9 +160,12 @@ public struct SanitizationCertificate: Codable, Equatable, Sendable {
         afterChangeCount = after.recordedChangeCount
         beforeFakeRedactionCount = before.fakeRedactionCount
         afterFakeRedactionCount = after.fakeRedactionCount
+        beforeHiddenCount = before.hiddenCount
+        afterHiddenCount = after.hiddenCount
         removedFieldCount = before.fields.subtracting(after.fields).count
         historyScrubbed = before.hasHistory && !after.hasHistory
-        verifiedClean = !after.hasRisks
+        remaining = after.remaining
+        verifiedClean = after.remaining.isEmpty
     }
 
     public static func sha256Hex(of url: URL) throws -> (hash: String, size: Int) {

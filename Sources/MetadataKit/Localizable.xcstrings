@@ -832,6 +832,53 @@
         }
       }
     },
+    "Changes, comments and notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Änderungen, Kommentare und Notizen"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cambios, comentarios y notas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modifications, commentaires et notes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "変更履歴、コメント、ノート"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 기록, 메모, 노트"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修订、批注和备注"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修訂、註解與備忘稿"
+          }
+        }
+      }
+    },
     "Checks cover supported metadata and document history. Review the visible content separately.": {
       "extractionState": "manual",
       "localizations": {
@@ -921,6 +968,53 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "不重新編碼文件就無法更改 CodePage。"
+          }
+        }
+      }
+    },
+    "Comments, notes and hidden content were not fully checked": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kommentare, Notizen und ausgeblendete Inhalte nicht vollständig geprüft"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comentarios, notas y contenido oculto sin comprobar por completo"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Commentaires, notes et contenus masqués non entièrement vérifiés"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コメント、ノート、非表示の内容は一部未検査"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메모, 노트, 숨겨진 내용은 일부 검사하지 않음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未完整检查批注、备注和隐藏内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未完整檢查註解、備忘稿和隱藏內容"
           }
         }
       }
@@ -1481,6 +1575,53 @@
         }
       }
     },
+    "Hidden content": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ausgeblendete Inhalte"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenido oculto"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenus masqués"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "非表示の内容"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "숨겨진 내용"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏的内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隱藏的內容"
+          }
+        }
+      }
+    },
     "Last editor differs from original author": {
       "localizations": {
         "de": {
@@ -1988,53 +2129,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "重新讀取結果"
-          }
-        }
-      }
-    },
-    "Recorded changes": {
-      "extractionState": "manual",
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Erfasste Änderungen"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cambios registrados"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Modifications enregistrées"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "変更履歴とコメント"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "변경 기록 및 메모"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "修订和批注记录"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "修訂與註解記錄"
           }
         }
       }
@@ -2733,6 +2827,53 @@
         }
       }
     },
+    "This file could not be fully checked": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Datei konnte nicht vollständig geprüft werden"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Este archivo no se pudo comprobar por completo"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce fichier n’a pas pu être entièrement vérifié"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このファイルは完全には検査できませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 파일은 전부 검사할 수 없었습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件无法完整检查"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此檔案無法完整檢查"
+          }
+        }
+      }
+    },
     "This file format can’t store %@.": {
       "localizations": {
         "de": {
@@ -2775,6 +2916,52 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "此檔案格式無法儲存 %@。"
+          }
+        }
+      }
+    },
+    "This file is digitally signed. Removing its comments, notes and edit records would break the signature.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Datei ist digital signiert. Das Entfernen der Kommentare, Notizen und Bearbeitungsprotokolle würde die Signatur ungültig machen."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Este archivo tiene firma digital. Eliminar sus comentarios, sus notas y su registro de cambios invalidaría la firma."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce fichier est signé numériquement. Supprimer ses commentaires, ses notes et son journal des modifications invaliderait la signature."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このファイルにはデジタル署名があります。コメント、ノート、編集記録を削除すると署名が無効になります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 파일에는 디지털 서명이 있습니다. 메모, 노트, 편집 기록을 삭제하면 서명이 무효화됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件带有数字签名，删除其中的批注、备注和编辑记录会使签名失效。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此檔案帶有數位簽章，刪除其中的註解、備忘稿與編輯記錄會使簽章失效。"
           }
         }
       }

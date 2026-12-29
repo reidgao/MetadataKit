@@ -71,6 +71,24 @@ struct PDFAssembler {
     static let catalog = "<</Type/Catalog/Pages 2 0 R>>"
     static let pages = "<</Type/Pages/Kids[3 0 R]/Count 1>>"
     static let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>"
+
+    /// One save the way Word exports it: a complete table that marks a note and the object stream
+    /// holding it free, then an empty table whose /XRefStm stream locates both.
+    static func wordExport() -> PDFAssembler {
+        var pdf = PDFAssembler()
+        pdf.object(1, catalog)
+        pdf.object(2, pages)
+        pdf.object(3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Annots[5 0 R]>>")
+        pdf.object(4, "<</Title(Draft)>>")
+        let container = pdf.bytes.count
+        pdf.objectStream(6, holding: [(5, "<</Type/Annot/Subtype/Text/Rect[9 9 29 29]/Contents(Hidden note)>>")])
+        let stream = pdf.bytes.count
+        pdf.stream(7, dict: "/Type/XRef/Size 8/Index[5 2]/W[1 2 1]",
+                   data: [2, 0, 6, 0, 1, UInt8(container >> 8), UInt8(container & 0xFF), 0])
+        pdf.table(trailer: "/Size 8/Root 1 0 R/Info 4 0 R", free: [5, 6])
+        pdf.table(trailer: "/Size 8/Root 1 0 R/Info 4 0 R/XRefStm \(stream)")
+        return pdf
+    }
 }
 
 /// The raw bytes plus every stream that inflates: what anyone could recover from the file.

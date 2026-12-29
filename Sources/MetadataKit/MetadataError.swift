@@ -7,6 +7,8 @@ import Foundation
 /// one friendly message, and the English detail stays in the value for logs (`String(reflecting:)`).
 public enum MetadataError: LocalizedError, Equatable {
     case signedPDF
+    /// The signature covers comments and notes, but not the document's properties.
+    case signedOffice
     case encryptedPDF
     /// Removing from this PDF would leave earlier copies of the values in the file, so nothing was written.
     case pdfRemovalUnverifiable
@@ -84,6 +86,7 @@ public enum MetadataError: LocalizedError, Equatable {
     var message: String.LocalizationValue {
         switch self {
         case .signedPDF: "This PDF is digitally signed. Changing it would break the signature."
+        case .signedOffice: "This file is digitally signed. Removing its comments, notes and edit records would break the signature."
         case .encryptedPDF: "This PDF is encrypted. Save an unencrypted copy to edit its metadata."
         case .pdfRemovalUnverifiable:
             "Metadata couldn’t be removed from this PDF without leaving earlier copies in the file, so the file was left as it was."
